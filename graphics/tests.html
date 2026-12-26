@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Automated Tests</title>
+<!--
+  Automated tests for Parts 1-4. Serve the folder with  python3 -m http.server 8000  and open
+  http://localhost:8000/tests.html
+
+  Each part is loaded into an iframe from the same server, so this page can call the part's own functions and
+  read its variables (iframe.contentWindow.eval). No test libraries are used. Two kinds of test:
+    * unit tests of the JavaScript that builds and animates the scene: geometry, normals, winding,
+      projection matrices, bobbing, the window's panel lights, the L-system and the turtle;
+    * pixel tests: the part renders one frame and gl.readPixels reads the result back, e.g. to check that
+      a lighting term really is zero when switched off, or that the window tints the left of the room warmer.
+  Pixel tests compare readings with each other (brighter / darker / equal) rather than with fixed colours,
+  so they do not depend on the exact screen size.
+-->
+<style>
+   body { margin: 0; padding: 16px; font-family: Arial, Helvetica, sans-serif; background: #fff; color: #000; }
+   h1 { font-size: 22px; margin: 0 0 8px; }
+   table { border-collapse: collapse; width: 100%; font-size: 13px; }
+   th, td { border: 1px solid #999; padding: 4px 6px; text-align: left; vertical-align: top; }
+   td.pass { color: #080; font-weight: bold; }
+   td.fail { color: #c00; font-weight: bold; }
+   iframe { position: absolute; left: -10000px; top: 0; width: 900px; height: 560px; border: 0; }
+</style>
+</head>
+<body>
+   <h1>Automated Tests</h1>
+   <p id="summary">Running…</p>
+   <table>
+      <thead><tr><th>#</th><th>Part</th><th>Test</th><th>Expected</th><th>Actual</th><th>Result</th></tr></thead>
+      <tbody id="rows"></tbody>
+   </table>
+   <p id="timing"></p>
+
+<script>
+   const results = [];
+   window.testResults = results;
+
+   /** Runs one test. fn returns {pass, actual}; an exception counts as a failure. */
+   function test(part, name, expected, fn) {
+      let row;
+      try {
+         let r = fn();
+         row = { part, name, expected, actual: r.actual, pass: !!r.pass };
+      } catch (e) {
+         row = { part, name, expected, actual: "error: " + e.message, pass: false };
+      }
+      results.push(row);
+      let tr = document.createElement("tr");
+      tr.innerHTML = `<td>${results.length}</td><td>${part}</td><td>${row.name}</td><td>${row.expected}</td>` +
+                     `<td>${row.actual}</td><td class="${row.pass ? "pass" : "fail"}">${row.pass ? "Pass" : "Fail"}</td>`;
+      document.getElementById("rows").appendChild(tr);
+   }
+   const round = (x, d = 3) => Number(x.toFixed(d));
+
+   /**
+    * Loads a part into a hidden iframe and resolves with an eval function for that page.
+    * If the part stopped while starting up (e.g. no WebGL, glMatrix not loaded from the CDN, a shader error),
+    * its fail() shows a <p class="error"> message; that message is reported instead of the confusing
+    * "variable used before initialization" error the first test would otherwise hit.
+    */
+   function loadPart(file) {
+      return new Promise((resolve, reject) => {
+         let frame = document.createElement("iframe");
+         frame.src = file;
+         frame.onload = () => setTimeout(() => {
+            let failed = frame.contentDocument.querySelector("p.error");
+            if (failed) return reject(new Error(`${file} could not start: ${failed.textContent}`));
+            resolve({ frame, E: code => frame.contentWindow.eval(code) });
+         }, 300);
+         frame.onerror = reject;
+         document.body.appendChild(frame);
+      });
+   }
+
+   // Helpers injected into each part: pixel reading and world -> pixel projection
+   const HELPERS = `
+      window.__px = function (x, y, n) {             // average colour of an n x n patch at (x, y)
+         n = n || 1;
+         let buf = new Uint8Array(4 * n * n), h = Math.floor(n / 2);
+         gl.readPixels(x - h, y - h, n, n, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+         let s = [0, 0, 0];
+         for (let i = 0; i < n * n; i++) { s[0] += buf[4*i]; s[1] += buf[4*i+1]; s[2] += buf[4*i+2]; }
+         return s.map(v => v / (n * n));
+      };
+      window.__project = function (world, P, V) {    // world point -> drawing-buffer pixel
+         let c = vec4.transformMat4([], [world[0], world[1], world[2], 1], V);
+         let p = vec4.transformMat4([], c, P);
+         return [Math.round((p[0] / p[3] * 0.5 + 0.5) * canvas.width), Math.round((p[1] / p[3] * 0.5 + 0.5) * canvas.height)];
+      };
+   `;
+
+   // ---------- Shared mesh check: one test per part covering all of that part's generated meshes ----------
+   function meshTest(part, label, meshes) {
+      test(part, `${label}: mesh data is valid`,
+           "array lengths match, indices in range; unit normals (w = 0), positions w = 1; " +
+           "every triangle anticlockwise from outside ((p1−p0)×(p2−p0) agrees with the vertex normals)", () => {
+         let arrayProblems = 0, worstNormal = 0, badW = 0, wrongWinding = 0, triangles = 0;
+         for (let mesh of meshes) {
+            let n = mesh.vertices.length;
+            if (mesh.normals.length !== n || mesh.colors.length !== n || mesh.texcoords.length !== n) arrayProblems++;
+            if (mesh.indices.some(t => t.some(i => i >= n))) arrayProblems++;
+            mesh.normals.forEach(nm => {
+               worstNormal = Math.max(worstNormal, Math.abs(Math.hypot(nm[0], nm[1], nm[2]) - 1));
+               if (nm[3] !== 0) badW++;
+            });
+            mesh.vertices.forEach(v => { if (v[3] !== 1) badW++; });
+            for (let t of mesh.indices) {
+               let [a, b, c] = t.map(i => mesh.vertices[i]);
+               let e1 = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], e2 = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+               let g = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+               if (Math.hypot(...g) < 1e-12) continue;           // degenerate (at a pole)
+               let nn = [0, 0, 0];
+               t.forEach(i => { nn[0] += mesh.normals[i][0]; nn[1] += mesh.normals[i][1]; nn[2] += mesh.normals[i][2]; });
+               triangles++;
+               if (g[0]*nn[0] + g[1]*nn[1] + g[2]*nn[2] <= 0) wrongWinding++;
+            }
+         }
+         let pass = arrayProblems === 0 && worstNormal < 1e-6 && badW === 0 && wrongWinding === 0 && triangles > 0;
+         return { pass, actual: `${triangles} triangles, ${wrongWinding} wound wrongly; largest normal-length error ` +
+                                `${worstNormal.toExponential(1)}; ${badW} wrong w; ${arrayProblems} array problems` };
+      });
+   }
+
+   // =================================================================================================
+   async function runAll() {
+      // ----------------------------------- Part 1 -----------------------------------
+      {
+         let { frame, E } = await loadPart("part1.html");
+         E(HELPERS);
+         let gem = E("gem");
+         const P1 = "1";
+         test(P1, "Emerald is a polyhedron with flat, outward-facing facets",
+              "≥ 8 faces; the three vertices of each triangle share one normal; every normal points outwards", () => {
+            let mixed = 0, inward = 0;
+            for (let t of gem.indices) {
+               let [a, b, c] = t.map(i => gem.normals[i]);
+               if ([0, 1, 2].some(k => Math.abs(a[k] - b[k]) > 1e-9 || Math.abs(a[k] - c[k]) > 1e-9)) mixed++;
+               let ctr = [0, 1, 2].map(k => t.reduce((s, i) => s + gem.vertices[i][k], 0) / 3);
+               if (a[0] * ctr[0] + a[1] * (ctr[1] + 0.27) + a[2] * ctr[2] <= 0) inward++;   // (0, -0.27, 0) is inside the gem
+            }
+            return { pass: gem.faceCount >= 8 && mixed === 0 && inward === 0,
+                     actual: `${gem.faceCount} faces, ${gem.indices.length} triangles; ${mixed} with mixed normals, ${inward} inward` };
+         });
+         meshTest(P1, "Emerald", [gem]);
+         test(P1, "Projection is trimetric and parallel", "orthographic matrix (P[11] = 0, P[15] = 1); foreshortening of x, y, z all differ by > 0.05", () => {
+            let P = E("P"), f = E("foreshortening(M_view)");
+            let d = Math.min(Math.abs(f[0]-f[1]), Math.abs(f[1]-f[2]), Math.abs(f[0]-f[2]));
+            return { pass: P[11] === 0 && P[15] === 1 && d > 0.05,
+                     actual: `P[11] = ${P[11]}, P[15] = ${P[15]}; foreshortening ${f.map(x => round(x)).join(", ")}` };
+         });
+         test(P1, "Object fits the clipping volume at every angle", "|x|, |y|, |z| < 1 in clip coordinates for 72 angles", () => {
+            let worst = E(`(() => {
+               let worst = 0;
+               for (let k = 0; k < 72; k++) {
+                  let M = modelMatrix(k * Math.PI / 36);
+                  for (let v of gem.vertices) {
+                     let c = vec4.transformMat4([], v, M); c = vec4.transformMat4([], c, M_view); c = vec4.transformMat4([], c, P);
+                     worst = Math.max(worst, Math.abs(c[0] / c[3]), Math.abs(c[1] / c[3]), Math.abs(c[2] / c[3]));
+                  }
+               }
+               return worst; })()`);
+            return { pass: worst < 1, actual: `largest coordinate ${round(worst)}` };
+         });
+         test(P1, "Ambient shading is linear in the light (pixel test)", "doubling L_a doubles the pixel value (±2/255)", () => {
+            let r = E(`(() => {
+               paused = true; angle = 0.3; showNormals = false; showAxes = false;
+               render(performance.now());       // first frame sizes the canvas; only then pick the probe point
+               let x = Math.round(canvas.width / 2), y = Math.round(canvas.height * 0.52);
+               ambientLevel = 0.5; render(performance.now()); let a = __px(x, y);
+               ambientLevel = 1.0; render(performance.now()); let b = __px(x, y);
+               return { a, b }; })()`);
+            let err = Math.max(...r.a.map((v, i) => Math.abs(2 * v - r.b[i])));
+            return { pass: err <= 2 && r.a[1] > 10, actual: `L_a 0.5: [${r.a}], L_a 1.0: [${r.b}]` };
+         });
+         test(P1, "No WebGL errors", "gl.getError() = NO_ERROR", () => {
+            let e = E("gl.getError()");
+            return { pass: e === 0, actual: e };
+         });
+         frame.remove();
+      }
+
+      // ----------------------------------- Part 2 -----------------------------------
+      {
+         let { frame, E } = await loadPart("part2.html");
+         E(HELPERS);
+         E("document.body.classList.add('panel-hidden'); paused = true; simTime = 4;");
+         const P2 = "2";
+         test(P2, "Projection is perspective", "P[11] = −1 (w = −z) after rendering", () => {
+            let p = E("render(performance.now()); P[11]");
+            return { pass: p === -1, actual: `P[11] = ${p}` };
+         });
+         test(P2, "Three or more objects, each with its own texture", "≥ 3 exhibits, all textures different", () => {
+            let n = E("EXHIBITS.length"), distinct = E("new Set(EXHIBITS.map(e => e.texture)).size");
+            return { pass: n >= 3 && distinct === n, actual: `${n} exhibits, ${distinct} textures: ${E("EXHIBITS.map(e => e.name).join(', ')")}` };
+         });
+         test(P2, "Exhibits bob sinusoidally with different amplitudes and periods",
+              "for each exhibit max − min = 2A and y(t + T) = y(t); A and T all differ", () => {
+            let r = E(`EXHIBITS.map(ex => {
+               let lo = Infinity, hi = -Infinity, periodErr = 0;
+               for (let i = 0; i <= 2000; i++) {
+                  let t = ex.T * i / 2000, y = bob(ex, t);
+                  lo = Math.min(lo, y); hi = Math.max(hi, y);
+                  periodErr = Math.max(periodErr, Math.abs(bob(ex, t + ex.T) - y));
+               }
+               return { range: hi - lo, A: ex.A, T: ex.T, periodErr };
+            })`);
+            let ok = r.every(x => Math.abs(x.range - 2 * x.A) < 1e-4 && x.periodErr < 1e-9) &&
+                     new Set(r.map(x => x.A)).size === r.length && new Set(r.map(x => x.T)).size === r.length;
+            return { pass: ok, actual: r.map(x => `A ${x.A}, T ${x.T} s: range ${round(x.range, 4)}`).join("; ") };
+         });
+         meshTest(P2, "Amphora and Fabergé egg", [E("amphora()"), E("jewelledEgg()")]);
+         test(P2, "Normal matrix keeps normals perpendicular", "(VM t) · (N n) = 0 for tangent t ⟂ n, 100 random cases", () => {
+            let worst = E(`(() => {
+               let worst = 0, rnd = mulberry32(1);
+               for (let k = 0; k < 100; k++) {
+                  let M = mat4.create();
+                  mat4.translate(M, M, [rnd(), rnd(), rnd()]);
+                  mat4.rotate(M, M, rnd() * 6, [rnd(), rnd(), rnd()]);
+                  mat4.scale(M, M, [0.5 + rnd(), 0.5 + rnd(), 0.5 + rnd()]);   // non-uniform on purpose
+                  let MV = mat4.multiply([], V, M), N = mat4.transpose([], mat4.invert([], MV));
+                  let n = vec3.normalize([], [rnd() - 0.5, rnd() - 0.5, rnd() - 0.5]);
+                  let t = vec3.normalize([], vec3.cross([], n, [rnd(), rnd(), rnd()]));
+                  let tt = vec4.transformMat4([], [...t, 0], MV), nn = vec4.transformMat4([], [...n, 0], N);
+                  worst = Math.max(worst, Math.abs(vec3.dot(vec3.normalize([], tt.slice(0, 3)), vec3.normalize([], nn.slice(0, 3)))));
+               }
+               return worst; })()`);
+            return { pass: worst < 1e-5, actual: `largest |dot| ${worst.toExponential(1)}` };
+         });
+         test(P2, "Lighting terms switch off completely (pixel test)", "ambient, diffuse and specular off → floor pixel black", () => {
+            let r = E(`(() => {
+               render(performance.now()); let xy = __project([0, 0, 3], P, V);
+               switches = [1, 1, 1, 1]; render(performance.now()); let on = __px(xy[0], xy[1], 5);
+               switches = [0, 0, 0, 1]; render(performance.now()); let off = __px(xy[0], xy[1], 5);
+               switches = [1, 1, 1, 1];
+               return { on, off }; })()`);
+            return { pass: Math.max(...r.off) === 0 && Math.max(...r.on) > 20, actual: `on [${r.on.map(Math.round)}], off [${r.off}]` };
+         });
+         test(P2, "Point light is attenuated with distance (pixel test)",
+              "floor under the orb brighter than floor 3.5 units away; far floor brighter with attenuation switched off", () => {
+            let r = E(`(() => {
+               const sum = p => p[0] + p[1] + p[2];
+               render(performance.now()); let o = orbPosition(simTime);
+               let a = __project([o[0], 0, o[2]], P, V), b = __project([o[0] + 3.5, 0, o[2]], P, V), c = __project([4, 0, -2], P, V);
+               switches = [1, 1, 1, 1]; render(performance.now());
+               let near = sum(__px(a[0], a[1], 7)), far = sum(__px(b[0], b[1], 7)), withAtt = sum(__px(c[0], c[1], 5));
+               switches = [1, 1, 1, 0]; render(performance.now());
+               let without = sum(__px(c[0], c[1], 5));
+               switches = [1, 1, 1, 1];
+               return { near, far, withAtt, without }; })()`);
+            return { pass: r.near > 1.5 * r.far && r.without > r.withAtt,
+                     actual: `near ${Math.round(r.near)}, far ${Math.round(r.far)}; far floor with attenuation ` +
+                             `${Math.round(r.withAtt)}, without ${Math.round(r.without)} (sum of RGB)` };
+         });
+         test(P2, "No WebGL errors", "gl.getError() = NO_ERROR", () => {
+            let e = E("gl.getError()");
+            return { pass: e === 0, actual: e };
+         });
+         frame.remove();
+      }
+
+      // ----------------------------------- Part 3 -----------------------------------
+      {
+         let { frame, E } = await loadPart("part3.html");
+         E(HELPERS);
+         E("document.body.classList.add('panel-hidden'); paused = true; simTime = 4; orbOn = 0; moonAmount = 0;");
+         const P3 = "3";
+         test(P3, "One point light per glass panel, placed on the glass",
+              "25 panels; weights sum to 1; every light inside the window, in front of the wall", () => {
+            let n = E("regions.length"), nv = E("NUM_VPL"), s = E("vpls.reduce((s, p) => s + p.weight, 0)");
+            let placed = E("vpls.every(p => Math.hypot(p.local[0], p.local[1]) < ROSE.outerEnd && p.world[2] > ROOM.back)");
+            let pass = n === nv && n === 25 && Math.abs(s - 1) < 1e-9 && placed;
+            return { pass, actual: `${n} lights, Σ weights = ${round(s, 12)}; all on the glass: ${placed}` };
+         });
+         test(P3, "Panel colours are valid and follow the design", "all channels in [0,1]; left (amber) panel R > B, right (blue) panel B > R", () => {
+            let g = E("regions");
+            let valid = g.every(r => r.colour.every(c => c >= 0 && c <= 1));
+            let amber = g[1 + 6].colour, blue = g[1 + 0].colour;
+            return { pass: valid && amber[0] > amber[2] && blue[2] > blue[0],
+                     actual: `amber [${amber.map(c => round(c, 2))}], blue [${blue.map(c => round(c, 2))}]` };
+         });
+         meshTest(P3, "Stone tracery", [E("roseTracery()")]);
+         test(P3, "Glass glows on its own (pixel test)", "glass pixel unchanged when the window's room lighting is off", () => {
+            let r = E(`(() => {
+               render(performance.now()); let xy = __project([WINDOW.centre[0] - 0.42 * WINDOW.radius, WINDOW.centre[1], WINDOW.centre[2] + 0.003], P, V);
+               windowOn = 1; render(performance.now()); let a = __px(xy[0], xy[1], 3);
+               windowOn = 0; render(performance.now()); let b = __px(xy[0], xy[1], 3);
+               windowOn = 1;
+               return { a, b }; })()`);
+            let d = Math.max(...r.a.map((v, i) => Math.abs(v - r.b[i])));
+            return { pass: d <= 2 && Math.max(...r.a) > 40, actual: `on [${r.a.map(Math.round)}], off [${r.b.map(Math.round)}]` };
+         });
+         test(P3, "Window lights the room (pixel test, orb off)", "floor in front of the window brighter with window light on", () => {
+            let r = E(`(() => {
+               render(performance.now()); let xy = __project([-1.0, 0, -2.0], P, V);   // floor between the plinths
+               windowOn = 1; render(performance.now()); let on = __px(xy[0], xy[1], 7);
+               windowOn = 0; render(performance.now()); let off = __px(xy[0], xy[1], 7);
+               windowOn = 1;
+               return { on: on.reduce((s, v) => s + v, 0), off: off.reduce((s, v) => s + v, 0) }; })()`);
+            return { pass: r.on > r.off + 30, actual: `on ${Math.round(r.on)}, off ${Math.round(r.off)} (sum of RGB)` };
+         });
+         test(P3, "Different parts of the window give different colours (pixel test)", "left plinth top warmer (higher R/B) than right plinth top", () => {
+            let r = E(`(() => {
+               render(performance.now()); let L = __project([-2.1, 1.0, 0.0], P, V), R = __project([2.1, 1.0, 0.0], P, V);
+               render(performance.now());
+               let l = __px(L[0], L[1], 5), rr = __px(R[0], R[1], 5);
+               return { l, r: rr }; })()`);
+            let ratioL = r.l[0] / Math.max(1, r.l[2]), ratioR = r.r[0] / Math.max(1, r.r[2]);
+            return { pass: ratioL > ratioR, actual: `R/B left ${round(ratioL, 2)}, right ${round(ratioR, 2)}` };
+         });
+         test(P3, "Moonlight brightens the panels it passes behind",
+              "backlight = 1.65 at the moon, 0.45 far away, 1 with the moon off; left petal brighter with the moon on the left (pixel test)", () => {
+            let f = E("[backlight([0.2, 0.1], [0.2, 0.1], 1), backlight([5, 5], [0, 0], 1), backlight([0.3, 0], [0, 0], 0)]");
+            let formulaOk = Math.abs(f[0] - 1.65) < 1e-9 && Math.abs(f[1] - 0.45) < 1e-6 && f[2] === 1;
+            let r = E(`(() => {
+               moonAmount = 1;
+               render(performance.now()); let xy = __project([WINDOW.centre[0] - 0.42 * WINDOW.radius, WINDOW.centre[1], WINDOW.centre[2] + 0.003], P, V);
+               // moonPosition: x = 1.6 sin(2 pi t / 24); t = 21.6 gives x = -0.94, t = 2.4 gives x = +0.94
+               simTime = 21.6; render(performance.now()); let left = __px(xy[0], xy[1], 3);
+               simTime = 2.4;  render(performance.now()); let right = __px(xy[0], xy[1], 3);
+               moonAmount = 0; simTime = 4;
+               return { left: left.reduce((s, v) => s + v, 0), right: right.reduce((s, v) => s + v, 0) }; })()`);
+            return { pass: formulaOk && r.left > r.right,
+                     actual: `backlight ${f.map(x => round(x, 4)).join(", ")}; moon left ${Math.round(r.left)}, moon right ${Math.round(r.right)}` };
+         });
+         test(P3, "No WebGL errors", "gl.getError() = NO_ERROR", () => {
+            let e = E("gl.getError()");
+            return { pass: e === 0, actual: e };
+         });
+         frame.remove();
+      }
+
+      // ----------------------------------- Part 4 -----------------------------------
+      {
+         let { frame, E } = await loadPart("part4.html");
+         E(HELPERS);
+         E("document.body.classList.add('panel-hidden'); paused = true;");
+         const P4 = "4";
+         const wordString = "w => w.map(m => m.s + (m.p.length ? '(' + m.p.map(x => +x.toFixed(4)).join(',') + ')' : '')).join('')";
+         test(P4, "Seeds make trees reproducible and varied", "derive(6, 42) twice → identical words; derive(6, 1) ≠ derive(6, 2)", () => {
+            let a = E(`(${wordString})(derive(6, 42))`), b = E(`(${wordString})(derive(6, 42))`);
+            let c = E(`(${wordString})(derive(6, 1))`), d = E(`(${wordString})(derive(6, 2))`);
+            return { pass: a === b && c !== d, actual: `seed 42: ${a.length} characters, identical: ${a === b}; seeds 1 and 2 differ: ${c !== d}` };
+         });
+         test(P4, "Derivation is complete and well formed", "brackets balanced; no apex A left; segments from generations 0 to 6; blossom clusters present", () => {
+            let r = E(`(() => {
+               let w = derive(6, 7), d = 0, min = 0;
+               for (let m of w) { if (m.s === '[') d++; if (m.s === ']') d--; min = Math.min(min, d); }
+               return { d, min, A: w.filter(m => m.s === 'A').length, maxK: Math.max(...w.filter(m => m.s === 'F').map(m => m.p[1])),
+                        B: w.filter(m => m.s === 'B').length }; })()`);
+            return { pass: r.d === 0 && r.min === 0 && r.A === 0 && r.maxK === 6 && r.B > 0,
+                     actual: `final depth ${r.d}, minimum ${r.min}; A left: ${r.A}; highest generation ${r.maxK}; ${r.B} blossom clusters` };
+         });
+         test(P4, "Stochastic productions follow their probabilities", "3/2/1 branches with p ≈ 0.55/0.35/0.10 (±0.015) over 20,000 rewrites", () => {
+            let c = E(`(() => {
+               let rand = mulberry32(99), c = { 1: 0, 2: 0, 3: 0 };
+               for (let i = 0; i < 20000; i++) c[produce(mod("A", 0.2, 1), rand, 6).filter(m => m.s === "A").length]++;
+               return c; })()`);
+            let f = [c[3], c[2], c[1]].map(x => x / 20000);
+            let ok = Math.abs(f[0] - 0.55) < 0.015 && Math.abs(f[1] - 0.35) < 0.015 && Math.abs(f[2] - 0.10) < 0.015;
+            return { pass: ok, actual: f.map(x => round(x)).join(" / ") };
+         });
+         test(P4, "Squared-radius rule holds at every fork", "r² of a branch = Σ r² of its children (+ its own tips), within 1e-9", () => {
+            let r = E(`(() => {
+               let word = derive(6, 5), radii = branchRadii(word);
+               let mods = [], parent = [], tips = [], cur = -1, st = [];
+               for (let m of word) {
+                  if (m.s === "F") { mods.push(m); parent.push(cur); tips.push(0); cur = mods.length - 1; }
+                  else if (m.s === "[") st.push(cur); else if (m.s === "]") cur = st.pop();
+                  else if (m.s === "B") tips[cur]++;
+               }
+               let worst = 0, checked = 0, t2 = LSYS.tipRadius * LSYS.tipRadius;
+               mods.forEach((m, i) => {
+                  if (m.p[2]) return;                                  // trunk segments have a deliberate flare
+                  let rhs = tips[i] * t2;
+                  mods.forEach((c, j) => { if (parent[j] === i) rhs += radii.get(c) ** 2; });
+                  worst = Math.max(worst, Math.abs(radii.get(m) ** 2 - rhs) / radii.get(m) ** 2); checked++;
+               });
+               return { worst, checked }; })()`);
+            return { pass: r.worst < 1e-9 && r.checked > 50, actual: `${r.checked} branches, largest relative error ${r.worst.toExponential(1)}` };
+         });
+         test(P4, "Growth adds branches in order and keeps blossoms in place",
+              "0 segments at g = 0, never fewer as g grows, all at the end; rebuilding at the same g gives identical blossoms", () => {
+            let r = E(`(() => {
+               let w = derive(6, 3), rd = branchRadii(w), counts = [];
+               for (let g = 0; g <= 8; g += 0.5) counts.push(interpret(w, rd, g, 8, 3).segments);
+               let same = JSON.stringify(interpret(w, rd, 8, 8, 3).blossoms.positions) === JSON.stringify(interpret(w, rd, 8, 8, 3).blossoms.positions);
+               return { counts, total: w.filter(m => m.s === "F").length, same }; })()`);
+            let mono = r.counts.every((c, i) => i === 0 || c >= r.counts[i - 1]);
+            return { pass: r.counts[0] === 0 && mono && r.counts[r.counts.length - 1] === r.total && r.same,
+                     actual: r.counts.join(" → ") + ` of ${r.total}; blossoms identical: ${r.same}` };
+         });
+         test(P4, "Tropism bends branches towards gravity", "mean blossom height lower with e = 0.12 than with e = 0", () => {
+            let r = E(`(() => {
+               let w = derive(6, 3), rd = branchRadii(w), e0 = LSYS.susceptibility;
+               let meanY = m => { let p = m.blossoms.positions, s = 0; for (let i = 1; i < p.length; i += 4) s += p[i]; return s / (p.length / 4); };
+               LSYS.susceptibility = 0;    let a = meanY(interpret(w, rd, 8, 8, 3));
+               LSYS.susceptibility = 0.12; let b = meanY(interpret(w, rd, 8, 8, 3));
+               LSYS.susceptibility = e0;
+               return { a, b }; })()`);
+            return { pass: r.b < r.a, actual: `e = 0: ${round(r.a)}, e = 0.12: ${round(r.b)}` };
+         });
+         meshTest(P4, "Bark (tubes and joints)", [E("(() => { let w = derive(6, 3); return nestedMesh(interpret(w, branchRadii(w), 8, 8, 3).bark); })()")]);
+         test(P4, "Fully grown tree renders without WebGL errors", "gl.getError() = NO_ERROR", () => {
+            let e = E("tree.g = tree.gEnd; rebuildTree(); render(performance.now()); gl.getError()");
+            return { pass: e === 0, actual: e };
+         });
+         // For information only, not a pass/fail test: the time depends on the machine and its load.
+         // Median of seven batches of five full rebuilds (interpret + buffer upload) of the grown tree.
+         let ms = E(`(() => {
+            let g0 = tree.g; tree.g = tree.gEnd;
+            let times = [];
+            for (let k = 0; k < 7; k++) {
+               let t0 = performance.now();
+               for (let i = 0; i < 5; i++) rebuildTree();
+               times.push((performance.now() - t0) / 5);
+            }
+            tree.g = g0;
+            times.sort((a, b) => a - b);
+            return times[3]; })()`);
+         document.getElementById("timing").textContent =
+            `For information (not a test): one full rebuild of the grown tree took ${round(ms, 1)} ms on this machine ` +
+            `(median of 7 batches); this varies with the machine and its load.`;
+         frame.remove();
+      }
+
+      let passed = results.filter(r => r.pass).length;
+      document.getElementById("summary").textContent =
+         `${passed} of ${results.length} tests passed` + (passed === results.length ? "." : ` — ${results.length - passed} failed.`);
+      window.testsDone = true;
+   }
+   runAll().catch(e => { document.getElementById("summary").textContent = "Test run stopped: " + e.message; window.testsDone = true; });
+</script>
+</body>
+</html>

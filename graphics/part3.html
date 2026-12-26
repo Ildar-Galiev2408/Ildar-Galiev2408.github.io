@@ -1,0 +1,1757 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Part 3: Rose Window</title>
+<!--
+  CS4102 Practical 2, Part 3 (advanced task): "The Rose Window"
+  Chosen task: a light-emitting surface where different parts of the surface have different colours.
+
+  Builds on Part 2. A rose window in the back wall glows in many colours and lights the room in those
+  colours. The glass is drawn as emitted light (texture colour x backlight); its light into the room is
+  approximated by one coloured point light per glass panel (virtual point lights, VPLs).
+    * stained glass; panel colours, areas, centroids ..... makeRoseWindowTexture(), analyseRegions()
+    * window geometry ................................... disc(), roseTracery(), transformMesh()
+    * emission and the VPL lighting loop ................ litFrag: backlight() and the VPL loop
+    * VPL set-up and per-frame update ................... "The rose window" section, updateWindowLights()
+
+  Controls: O orb light, W window light, V show the VPLs, M moonlight; plus the Part 2 controls.
+
+  Code sources (also listed in the report):
+    * External code: the mulberry32 seeded random-number generator. Algorithm by Tommy Ettinger, public
+      domain (https://gist.github.com/tommyettinger/46a874533244883189143505d203312c); this JavaScript
+      version is from bryc's public-domain collection (https://github.com/bryc/code/blob/master/jshash/PRNGs.md).
+    * Dependency: glMatrix 2.8.1, loaded from cdnjs.
+    * glInit, createProgram, initObject and drawObject, and the cubic B-spline and Bezier basis matrices,
+      are adapted from the module's example code.
+  Everything else is my own code.
+-->
+<style>
+   * { box-sizing: border-box; }
+   html, body { margin: 0; height: 100%; overflow: hidden; background: #08090b; }
+   body { font-family: Arial, Helvetica, sans-serif; }
+   /* The scene fills the window; the information panel sits in the strip on the right (H hides it) */
+   canvas { position: fixed; top: 0; left: 0; width: calc(100vw - 300px); height: 100vh;
+            display: block; cursor: grab; touch-action: none; }
+   canvas:active { cursor: grabbing; }
+   .placard {
+      position: fixed;
+      top: 10px;
+      right: 10px;
+      width: 280px;
+      max-height: calc(100vh - 20px);
+      overflow: auto;
+      background: #f2f2f2;
+      color: #222;
+      border: 1px solid #999;
+      padding: 10px 12px;
+      font-size: 14px;
+      line-height: 1.4;
+   }
+   body.panel-hidden canvas { width: 100vw; }
+   body.panel-hidden .placard { display: none; }
+   @media (max-width: 760px) {
+      canvas { width: 100vw; }
+      .placard { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; max-height: 40vh; }
+   }
+   .placard h1 { margin: 0 0 6px; font-size: 18px; }
+   .placard p { margin: 0 0 8px; }
+   ul.keys { margin: 0; padding-left: 18px; }
+   details { margin: 0 0 8px; }
+   details.more { margin: 8px 0 0; }
+   summary { cursor: pointer; }
+   pre.grammar { margin: 4px 0 0; padding: 4px 6px; background: #fff; border: 1px solid #ccc;
+                 font-size: 12px; overflow-x: auto; }
+   kbd { font-family: monospace; font-size: 12px; padding: 0 3px; border: 1px solid #999; border-radius: 2px; background: #fff; }
+   #status { margin: 8px 0 0; color: #555; min-height: 1em; }
+   .error { position: fixed; inset: 0; display: grid; place-items: center; color: #ffb4a8; padding: 20px; }
+</style>
+</head>
+<body>
+   <canvas id="gl-canvas">Sorry; your web browser does not support HTML5's canvas element.</canvas>
+
+   <aside class="placard" id="placard">
+      <h1>Part 3: Rose Window</h1>
+      <p>The stained-glass window is a light-emitting surface, and each coloured glass panel also lights the room
+         in its own colour.</p>
+      <ul class="keys">
+         <li><kbd>O</kbd> orb light on or off (shows the window's light alone)</li>
+         <li><kbd>W</kbd> window light on or off</li>
+         <li><kbd>V</kbd> show the window's point lights</li>
+         <li><kbd>M</kbd> moonlight behind the glass on or off</li>
+      </ul>
+      <details class="more">
+         <summary>More controls</summary>
+         <ul class="keys">
+            <li>Drag to orbit, scroll to zoom, <kbd>R</kbd> reset the view</li>
+            <li><kbd>Space</kbd> pause</li>
+            <li><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> ambient / diffuse / specular, <kbd>4</kbd> attenuation</li>
+            <li><kbd>N</kbd> normals, <kbd>H</kbd> hide this panel</li>
+         </ul>
+      </details>
+      <p id="status"></p>
+   </aside>
+
+   <script src="https://cdnjs.cloudflare.com/ajax/libs/gl-matrix/2.8.1/gl-matrix-min.js" type="text/javascript"></script>
+
+   <!-- ===================================================================================== -->
+   <!--  WebGL helpers (adapted from module example code, see credits above)                  -->
+   <!-- ===================================================================================== -->
+   <script>
+      /**
+       * Resizes the drawing buffer to the canvas's on-screen size, then clears colour and depth.
+       */
+      function glInit() {
+         let dpr = window.devicePixelRatio || 1;
+         let w = Math.round(Math.min(canvas.clientWidth * dpr, 2560));
+         let h = Math.round(Math.min(canvas.clientHeight * dpr, 1600));
+         if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
+            canvas.width = w;
+            canvas.height = h;
+         }
+         gl.clearColor(0.03, 0.03, 0.035, 1.0);
+         gl.clearDepth(1.0);
+         gl.viewport(0, 0, canvas.width, canvas.height);
+         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+         gl.enable(gl.DEPTH_TEST);
+      }
+
+      function compileShader(type, code) {
+         let shader = gl.createShader(type);
+         gl.shaderSource(shader, code);
+         gl.compileShader(shader);
+         if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            throw new Error("Shader compile error: " + gl.getShaderInfoLog(shader));
+         }
+         return shader;
+      }
+
+      function createProgram(vertCode, fragCode) {
+         let shaderprogram = gl.createProgram();
+         gl.attachShader(shaderprogram, compileShader(gl.VERTEX_SHADER, vertCode));
+         gl.attachShader(shaderprogram, compileShader(gl.FRAGMENT_SHADER, fragCode));
+         gl.linkProgram(shaderprogram);
+         if (!gl.getProgramParameter(shaderprogram, gl.LINK_STATUS)) {
+            throw new Error("Program link error: " + gl.getProgramInfoLog(shaderprogram));
+         }
+         return shaderprogram;
+      }
+
+      /**
+       * Uploads a canvas as a mipmapped, repeating texture. All our textures have power-of-two sizes,
+       * which WebGL 1 requires for mipmaps and REPEAT wrapping.
+       */
+      let anisotropyExt = null;
+      function createTexture(source) {
+         let texture = gl.createTexture();
+         gl.bindTexture(gl.TEXTURE_2D, texture);
+         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);   // (0,0) = bottom-left
+         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+         gl.generateMipmap(gl.TEXTURE_2D);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+         // Optional: anisotropic filtering keeps the floor sharp at grazing angles, where plain mipmapping
+         // (which assumes the pixel's footprint on the texture is square) blurs too much.
+         if (anisotropyExt) {
+            gl.texParameterf(gl.TEXTURE_2D, anisotropyExt.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+         }
+         return texture;
+      }
+
+      function createSolidTexture(rgba) {
+         let texture = gl.createTexture();
+         gl.bindTexture(gl.TEXTURE_2D, texture);
+         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(rgba));
+         return texture;
+      }
+
+      /**
+       * Uploads an object's arrays to the GPU and records the buffer references.
+       */
+      function initObject(object, texture) {
+         let indices = object.indices.flat();
+         function makeBuffer(target, data) {
+            let buffer = gl.createBuffer();
+            gl.bindBuffer(target, buffer);
+            gl.bufferData(target, data, gl.STATIC_DRAW);
+            return buffer;
+         }
+         return {
+            vertex_buffer: makeBuffer(gl.ARRAY_BUFFER, new Float32Array(object.vertices.flat())),
+            color_buffer:  makeBuffer(gl.ARRAY_BUFFER, new Float32Array(object.colors.flat())),
+            normal_buffer: makeBuffer(gl.ARRAY_BUFFER, new Float32Array(object.normals.flat())),
+            tex_buffer:    makeBuffer(gl.ARRAY_BUFFER, new Float32Array(object.texcoords.flat())),
+            index_buffer:  makeBuffer(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices)),
+            numIndices:    indices.length,
+            texture:       texture
+         };
+      }
+
+      function bindAttribute(shaderprogram, name, buffer, size) {
+         let location = gl.getAttribLocation(shaderprogram, name);
+         if (location === -1) return;     // attribute not used by this shader
+         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+         gl.vertexAttribPointer(location, size, gl.FLOAT, false, 0, 0);
+         gl.enableVertexAttribArray(location);
+      }
+
+      function drawObject(bufferObject, shaderprogram) {
+         bindAttribute(shaderprogram, "aPosition", bufferObject.vertex_buffer, 4);
+         bindAttribute(shaderprogram, "aColor",    bufferObject.color_buffer,  4);
+         bindAttribute(shaderprogram, "aNormal",   bufferObject.normal_buffer, 4);
+         bindAttribute(shaderprogram, "aTexCoord", bufferObject.tex_buffer,    2);
+         gl.activeTexture(gl.TEXTURE0);
+         gl.bindTexture(gl.TEXTURE_2D, bufferObject.texture);
+         gl.uniform1i(gl.getUniformLocation(shaderprogram, "uTexture"), 0);
+         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufferObject.index_buffer);
+         gl.drawElements(gl.TRIANGLES, bufferObject.numIndices, gl.UNSIGNED_SHORT, 0);
+      }
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Procedural textures                                                                  -->
+   <!-- ===================================================================================== -->
+   <script>
+      /** mulberry32 seeded random generator (Tommy Ettinger, public domain) */
+      function mulberry32(seed) {
+         return function() {
+            seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+            let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) / 4294967296;
+         };
+      }
+
+      /** Tileable value noise: a period x period grid of random values, smoothly interpolated. */
+      function makePeriodicNoise(period, rand) {
+         let grid = new Float32Array(period * period);
+         for (let i = 0; i < grid.length; i++) grid[i] = rand();
+         return function(u, v) {
+            let x = u * period, y = v * period;
+            let x0 = Math.floor(x), y0 = Math.floor(y);
+            let fx = x - x0, fy = y - y0;
+            let sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+            let xa = ((x0 % period) + period) % period, xb = (xa + 1) % period;
+            let ya = ((y0 % period) + period) % period, yb = (ya + 1) % period;
+            let top    = grid[ya * period + xa] + (grid[ya * period + xb] - grid[ya * period + xa]) * sx;
+            let bottom = grid[yb * period + xa] + (grid[yb * period + xb] - grid[yb * period + xa]) * sx;
+            return top + (bottom - top) * sy;
+         };
+      }
+
+      /** Fractal noise: several octaves of value noise, each twice as fine and half as strong. */
+      function makeFbm(rand, periods) {
+         let octaves = periods.map(p => makePeriodicNoise(p, rand));
+         return function(u, v) {
+            let n = 0, amp = 0.5, total = 0;
+            for (let o of octaves) { n += amp * o(u, v); total += amp; amp *= 0.5; }
+            return n / total;
+         };
+      }
+
+      function newCanvas(w, h) {
+         let cnv = document.createElement("canvas");
+         cnv.width = w;
+         cnv.height = h;
+         return cnv;
+      }
+
+      /**
+       * Fills a canvas pixel by pixel. fn(u, v) returns [r, g, b] in 0..255. v runs bottom to top,
+       * matching texture coordinates after the Y flip on upload.
+       */
+      function paintPixels(cnv, fn) {
+         let ctx = cnv.getContext("2d");
+         let w = cnv.width, h = cnv.height;
+         let img = ctx.createImageData(w, h);
+         for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+               let c = fn(x / w, 1 - (y + 0.5) / h);
+               let i = 4 * (y * w + x);
+               img.data[i] = c[0]; img.data[i + 1] = c[1]; img.data[i + 2] = c[2]; img.data[i + 3] = 255;
+            }
+         }
+         ctx.putImageData(img, 0, 0);
+         return ctx;
+      }
+
+      /** Draws something 9 times shifted by +-w, +-h, so shapes crossing an edge wrap around. */
+      function tiled(ctx, w, h, draw) {
+         for (let dx = -w; dx <= w; dx += w) {
+            for (let dy = -h; dy <= h; dy += h) {
+               ctx.save(); ctx.translate(dx, dy); draw(); ctx.restore();
+            }
+         }
+      }
+
+      /** Same, but only wrapping horizontally (for textures that wrap around an object). */
+      function tiledX(ctx, w, draw) {
+         for (let dx = -w; dx <= w; dx += w) {
+            ctx.save(); ctx.translate(dx, 0); draw(); ctx.restore();
+         }
+      }
+
+      const lerp = (a, b, t) => a + (b - a) * t;
+
+      // ---------- The emerald's inclusions (same as Part 1) ----------
+      function makeEmeraldTexture(size) {
+         let cnv = newCanvas(size, size);
+         let rand = mulberry32(20261114);
+         let fbm = makeFbm(rand, [4, 8, 16, 32, 64]);
+         let ctx = paintPixels(cnv, (u, v) => {
+            let n = Math.min(1, Math.max(0, (fbm(u, v) - 0.5) * 1.7 + 0.5));
+            let lum = 0.58 + 0.32 * n;
+            return [255 * lum * 0.93, 255 * lum, 255 * lum * 0.95];
+         });
+         ctx.lineCap = "round";
+         let needles = [];
+         for (let i = 0; i < 95; i++) {
+            let a = ((i < 70 ? 30 : 100) + (rand() - 0.5) * 24) * Math.PI / 180;
+            let len = 20 + rand() * 90;
+            needles.push({ x: rand() * size, y: rand() * size, dx: Math.cos(a) * len, dy: Math.sin(a) * len,
+                           w: 0.6 + rand() * 0.9, alpha: 0.16 + rand() * 0.26 });
+         }
+         tiled(ctx, size, size, () => {
+            for (let s of needles) {
+               ctx.strokeStyle = `rgba(255,255,255,${s.alpha})`;
+               ctx.lineWidth = s.w;
+               ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + s.dx, s.y + s.dy); ctx.stroke();
+            }
+         });
+         let specks = [];
+         for (let i = 0; i < 90; i++) specks.push([rand() * size, rand() * size, 0.6 + rand() * 1.4, 0.25 + rand() * 0.3]);
+         tiled(ctx, size, size, () => {
+            for (let s of specks) {
+               ctx.fillStyle = `rgba(10,40,25,${s[3]})`;
+               ctx.beginPath(); ctx.arc(s[0], s[1], s[2], 0, 2 * Math.PI); ctx.fill();
+            }
+         });
+         return cnv;
+      }
+
+      /**
+       * Black-figure style amphora decoration on terracotta. The band positions (in v, 0 at the foot)
+       * come from the amphora's geometry, so each band lands on the intended part of the vase.
+       * bands.aspect = (texture pixels per unit length around the belly) / (pixels per unit along the
+       * profile). Motifs are made `aspect` times wider in pixels so they look square on the vase.
+       */
+      function makeAmphoraTexture(bands) {
+         const W = 1024, H = 512;
+         let cnv = newCanvas(W, H);
+         let rand = mulberry32(31);
+         let fbm = makeFbm(rand, [4, 8, 16, 32]);
+         let ctx = paintPixels(cnv, (u, v) => {
+            let n = fbm(u, v);
+            return [lerp(158, 206, n), lerp(72, 108, n), lerp(36, 58, n)];   // mottled terracotta
+         });
+         const Y = v => (1 - v) * H;              // texture v -> canvas row
+         const glaze = "rgba(22,15,12,0.96)";     // black glaze
+         ctx.fillStyle = glaze;
+         ctx.strokeStyle = glaze;
+
+         function line(v, px) { ctx.fillRect(0, Y(v) - px / 2, W, px); }
+
+         // Foot, and everything from the neck up (neck, lip and the inside)
+         ctx.fillRect(0, Y(bands.foot), W, H - Y(bands.foot));
+         ctx.fillRect(0, 0, W, Y(bands.neck));
+
+         // Rays: black triangles rising from the lower body
+         let rayH = Y(bands.raysBottom) - Y(bands.raysTop);
+         let nRays = Math.max(8, Math.round(W / (0.55 * rayH * bands.aspect)));
+         for (let k = 0; k < nRays; k++) {
+            let x0 = k * W / nRays, x1 = (k + 1) * W / nRays;
+            ctx.beginPath();
+            ctx.moveTo(x0 + 1.5, Y(bands.raysBottom));
+            ctx.lineTo(x1 - 1.5, Y(bands.raysBottom));
+            ctx.lineTo((x0 + x1) / 2, Y(bands.raysTop));
+            ctx.closePath();
+            ctx.fill();
+         }
+         line(bands.raysBottom - 0.008, 3);
+         line(bands.raysTop + 0.012, 3);
+
+         // Meander (Greek key) frieze around the belly
+         let mTop = Y(bands.meanderTop), mBot = Y(bands.meanderBottom), mh = mBot - mTop;
+         line(bands.meanderTop + 0.012, 3);
+         line(bands.meanderBottom - 0.012, 3);
+         let nKeys = Math.max(6, Math.round(W / (1.05 * mh * bands.aspect)));
+         let cw = W / nKeys;
+         ctx.lineWidth = mh * 0.12;
+         ctx.lineJoin = "miter";
+         ctx.lineCap = "square";
+         // One key, in cell coordinates (0..1 across the cell, 0..1 down the band)
+         const key = [[0, 0.86], [0.78, 0.86], [0.78, 0.14], [0.14, 0.14], [0.14, 0.62], [0.54, 0.62], [0.54, 0.38], [0.36, 0.38]];
+         for (let k = 0; k < nKeys; k++) {
+            ctx.beginPath();
+            key.forEach((p, i) => {
+               let x = k * cw + p[0] * cw, y = mTop + p[1] * mh;
+               if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+            // the base line continues into the next cell
+            ctx.beginPath();
+            ctx.moveTo(k * cw + 0.78 * cw, mTop + 0.86 * mh);
+            ctx.lineTo((k + 1) * cw, mTop + 0.86 * mh);
+            ctx.stroke();
+         }
+
+         // Tongues hanging from the neck over the shoulder, alternating black and dark red
+         let tTop = Y(bands.neck), tBot = Y(bands.shoulder), th = tBot - tTop;
+         let nT = Math.max(12, Math.round(W / (0.32 * th * bands.aspect)));
+         let tw = W / nT;
+         for (let k = 0; k < nT; k++) {
+            ctx.fillStyle = k % 2 ? glaze : "rgba(105,28,20,0.95)";
+            let x = k * tw + tw * 0.1, w = tw * 0.8, r = w / 2;
+            ctx.beginPath();
+            ctx.moveTo(x, tTop);
+            ctx.lineTo(x + w, tTop);
+            ctx.lineTo(x + w, tBot - r);
+            ctx.arc(x + r, tBot - r, r, 0, Math.PI);
+            ctx.closePath();
+            ctx.fill();
+         }
+         ctx.fillStyle = glaze;
+         line(bands.shoulder - 0.012, 3);
+         return cnv;
+      }
+
+      
+      /**
+      * Generates the egg's enamel texture with a gold lattice,
+      * jewels and decorative bands. The aspect parameter adjusts
+      * the lattice slope so the diamonds look square on the surface.
+      */
+      function makeEggTexture(aspect) {
+         const W = 1024, H = 512;
+         let cnv = newCanvas(W, H);
+         let rand = mulberry32(57);
+         let fbm = makeFbm(rand, [4, 8, 16]);
+         let ctx = paintPixels(cnv, (u, v) => {
+            // Guilloche: fine engraved waves under translucent enamel
+            let wave = 0.5 + 0.5 * Math.sin(2 * Math.PI * (48 * u + 1.5 * Math.sin(2 * Math.PI * 6 * v)));
+            let n = fbm(u, v);
+            let t = 0.30 * wave + 0.25 * n;
+            return [lerp(18, 52, t), lerp(36, 92, t), lerp(110, 190, t)];
+         });
+         const Y = v => (1 - v) * H;
+
+         // Gold lattice: two families of lines with slope +-aspect (in pixels), so they cross at
+         // right angles on the egg itself
+         const N = 10, dx = W / N;
+         function goldStroke(x0, y0, x1, y1) {
+            [["#6e5018", 7], ["#d8ae52", 4], ["#fff0b8", 1]].forEach(([c, w]) => {
+               ctx.strokeStyle = c; ctx.lineWidth = w;
+               ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+            });
+         }
+         tiledX(ctx, W, () => {
+            for (let k = 0; k < N; k++) {
+               let x = k * dx;
+               goldStroke(x, H, x + H * aspect, 0);   // rising to the right
+               goldStroke(x, H, x - H * aspect, 0);   // rising to the left
+            }
+         });
+
+         // Jewels at the crossings. A "+" line from x_a and a "-" line from x_b meet where
+         // x_a + aspect*t = x_b - aspect*t, i.e. t = (x_b - x_a) / (2 aspect), t = height above the bottom.
+         let jewels = [];
+         for (let a = 0; a < N; a++) {
+            for (let b = -N; b < 2 * N; b++) {
+               let t = (b * dx - a * dx) / (2 * aspect);
+               if (t <= 0 || t >= H) continue;
+               let x = ((a * dx + aspect * t) % W + W) % W;
+               jewels.push([x, H - t, (a + b) % 2 === 0]);
+            }
+         }
+         tiledX(ctx, W, () => {
+            for (let [x, y, ruby] of jewels) {
+               let g = ctx.createRadialGradient(x - 2, y - 2, 0.5, x, y, 8);
+               if (ruby) { g.addColorStop(0, "#ffb3c2"); g.addColorStop(0.5, "#c0183c"); g.addColorStop(1, "#4a0414"); }
+               else      { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#cfe3f2"); g.addColorStop(1, "#5b6b7a"); }
+               ctx.fillStyle = "#6e5018";
+               ctx.beginPath(); ctx.arc(x, y, 9, 0, 2 * Math.PI); ctx.fill();
+               ctx.fillStyle = g;
+               ctx.beginPath(); ctx.arc(x, y, 7, 0, 2 * Math.PI); ctx.fill();
+            }
+         });
+
+         // Gold caps at the poles (hide the pinching of the lattice there) and a band with pearls
+         let gold = ctx.createLinearGradient(0, 0, 0, H);
+         gold.addColorStop(0, "#b88a35"); gold.addColorStop(0.5, "#e8c46c"); gold.addColorStop(1, "#b88a35");
+         ctx.fillStyle = gold;
+         ctx.fillRect(0, Y(1.0), W, Y(0.93) - Y(1.0));
+         ctx.fillRect(0, Y(0.07), W, Y(0.0) - Y(0.07));
+         ctx.fillRect(0, Y(0.53), W, Y(0.47) - Y(0.53));
+         let pearls = 48;
+         for (let k = 0; k < pearls; k++) {
+            let x = (k + 0.5) * W / pearls, y = Y(0.5);
+            let g = ctx.createRadialGradient(x - 2, y - 2, 0.5, x, y, 6);
+            g.addColorStop(0, "#ffffff"); g.addColorStop(1, "#bdb3a2");
+            ctx.fillStyle = g;
+            ctx.beginPath(); ctx.arc(x, y, 5.5, 0, 2 * Math.PI); ctx.fill();
+         }
+         return cnv;
+      }
+
+      /** Oak parquet: staggered planks with grain running along each plank. */
+      function makeParquetTexture() {
+         const S = 512, PW = 64;                          // 8 columns of planks, 64 px wide
+         let rand = mulberry32(99);
+         let fbm = makeFbm(rand, [4, 8, 16]);
+         let grain = makeFbm(rand, [8, 16, 32]);
+         // Each column repeats a pattern of plank lengths adding up to the full height, shifted
+         // by a random offset, so the texture still tiles.
+         let patterns = [[192, 320], [128, 128, 256], [256, 256], [160, 224, 128]];
+         let columns = [];
+         for (let c = 0; c < S / PW; c++) {
+            columns.push({ lengths: patterns[c % patterns.length], offset: Math.floor(rand() * S),
+                           tones: [0, 1, 2].map(() => 0.82 + 0.3 * rand()) });
+         }
+         return paintPixels(newCanvas(S, S), (u, v) => {
+            let x = u * S, y = v * S;
+            let col = columns[Math.floor(x / PW)];
+            let along = (y + col.offset) % S;
+            let plank = 0, start = 0;
+            while (along >= start + col.lengths[plank]) { start += col.lengths[plank]; plank++; }
+            let gap = (x % PW) < 1.5 || (along - start) < 1.5;
+            // Grain: noise stretched along the plank (u scaled up, v not)
+            let g = grain((u * 24) % 1, v);
+            let n = fbm(u, v);
+            let tone = col.tones[plank % 3] * (0.78 + 0.32 * g) * (0.92 + 0.12 * n);
+            if (gap) tone *= 0.35;
+            return [156 * tone, 100 * tone, 58 * tone];
+         }).canvas;
+      }
+
+      /**
+       * Mottled plaster. With `trim`, a dark skirting board runs along the bottom and a gilded
+       * picture rail along v = 0.62 (the wall's texture v runs from floor to ceiling).
+       */
+      function makePlasterTexture(base, seed, trim) {
+         let fbm = makeFbm(mulberry32(seed), [4, 8, 16, 32]);
+         return paintPixels(newCanvas(512, 512), (u, v) => {
+            let n = fbm(u, v);
+            if (trim && v < 0.055) {
+               let t = 0.75 + 0.25 * n * (v > 0.05 ? 1.4 : 1);
+               return [44 * t, 28 * t, 22 * t];
+            }
+            if (trim && Math.abs(v - 0.62) < 0.007) return [168 * (0.8 + 0.3 * n), 132 * (0.8 + 0.3 * n), 70];
+            let t = 0.84 + 0.3 * n;
+            return [base[0] * t, base[1] * t, base[2] * t];
+         }).canvas;
+      }
+
+      /**
+       * White marble: veins where sin(2 pi (2u + v) + turbulence) is close to zero.
+       * The sine's frequencies are whole numbers, so the pattern still tiles.
+       */
+      function makeMarbleTexture() {
+         let fbm = makeFbm(mulberry32(5), [4, 8, 16, 32, 64]);
+         return paintPixels(newCanvas(512, 512), (u, v) => {
+            let n = fbm(u, v);
+            let s = Math.sin(2 * Math.PI * (2 * u + v) + 7.5 * n);
+            let vein = Math.pow(1 - Math.abs(s), 7);
+            let base = 232 - 22 * n;
+            return [base - 80 * vein, base - 84 * vein, base - 76 * vein];
+         }).canvas;
+      }
+
+      // ---------- The rose window's stained glass ----------
+      // Everything about the window uses window-local coordinates: centre (0, 0), radius 1, y up.
+      // A local point (x, y) has texture coordinate ((x + 1) / 2, (y + 1) / 2).
+      const ROSE = {
+         centre: 0.20,      // radius of the central roundel
+         innerEnd: 0.62,    // the inner petals fill the ring from ROSE.centre to here
+         outerEnd: 0.94,    // the outer ring goes from ROSE.innerEnd to here (the stone frame covers the rest)
+         petals: 12,
+         // One colour per sector, anticlockwise from the right (0 degrees): blues and violets on the
+         // right, rubies at the top, ambers and golds on the left, greens and teals at the bottom.
+         // The amphora (left) and the egg (right) therefore receive differently coloured light.
+         colours: [[40, 80, 220], [90, 60, 210], [150, 50, 190], [200, 30, 110], [215, 30, 50], [230, 70, 30],
+                   [240, 150, 30], [235, 190, 50], [70, 170, 70], [30, 160, 120], [20, 150, 180], [30, 120, 220]]
+      };
+
+      /**
+       * Paints the stained glass: a gold central roundel with a ruby quatrefoil, twelve petals each
+       * holding a lancet (pointed-arch) light, and an outer ring of twelve roundels. The glass is
+       * mottled with noise, then black lead lines are drawn along every piece boundary.
+       */
+      function makeRoseWindowTexture() {
+         const S = 1024, C = S / 2, RP = S / 2 - 4;     // canvas size, centre and window radius in pixels
+         let cnv = newCanvas(S, S);
+         let ctx = cnv.getContext("2d", { willReadFrequently: true });   // pixels are read back twice
+         let rand = mulberry32(1248);
+         const step = 2 * Math.PI / ROSE.petals;
+
+         // Draw in window-local units: scale by the radius in pixels and flip y so that it points up
+         ctx.setTransform(RP, 0, 0, -RP, C, C);
+         ctx.fillStyle = "#000";
+         ctx.fillRect(-1.1, -1.1, 2.2, 2.2);
+
+         // Colour helper: scale by f, optionally mix towards white by w
+         const rgb = (c, f = 1, w = 0) =>
+            `rgb(${c.map(x => Math.round(Math.min(255, (x * (1 - w) + 255 * w) * f))).join(",")})`;
+         // Point at distance `along` from the centre in direction a, shifted sideways by `across`
+         const P = (a, along, across) => [along * Math.cos(a) - across * Math.sin(a),
+                                          along * Math.sin(a) + across * Math.cos(a)];
+         const circle = (x, y, r) => { ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); };
+         function wedge(r0, r1, a0, a1) {
+            ctx.beginPath();
+            ctx.arc(0, 0, r1, a0, a1);
+            ctx.arc(0, 0, r0, a1, a0, true);
+            ctx.closePath();
+         }
+         function lancet(a, r0, r1, w) {
+            let mid = r0 + (r1 - r0) * 0.55, ctrl = r1 - (r1 - r0) * 0.12;
+            ctx.beginPath();
+            ctx.moveTo(...P(a, r0, -w));
+            ctx.lineTo(...P(a, mid, -w));
+            ctx.quadraticCurveTo(...P(a, ctrl, -w), ...P(a, r1, 0));
+            ctx.quadraticCurveTo(...P(a, ctrl, w), ...P(a, mid, w));
+            ctx.lineTo(...P(a, r0, w));
+            ctx.closePath();
+         }
+
+         // 1. Glass
+         circle(0, 0, ROSE.centre); ctx.fillStyle = rgb([250, 205, 90]); ctx.fill();
+         for (let q = 0; q < 4; q++) {
+            let [x, y] = P(q * Math.PI / 2 + Math.PI / 4, 0.075, 0);
+            circle(x, y, 0.055); ctx.fillStyle = rgb([200, 30, 50]); ctx.fill();
+         }
+         circle(0, 0, 0.035); ctx.fillStyle = rgb([255, 245, 210]); ctx.fill();
+
+         for (let k = 0; k < ROSE.petals; k++) {
+            let a = k * step, c = ROSE.colours[k];
+            wedge(ROSE.centre, ROSE.innerEnd, a - step / 2, a + step / 2);
+            ctx.fillStyle = rgb(c, 0.62); ctx.fill();
+            lancet(a, 0.26, 0.58, 0.058);
+            ctx.fillStyle = rgb(c, 1.0, 0.12); ctx.fill();
+            wedge(ROSE.innerEnd, ROSE.outerEnd, a - step / 2, a + step / 2);
+            ctx.fillStyle = rgb(c, 0.42); ctx.fill();
+            let [x, y] = P(a, 0.78, 0);
+            circle(x, y, 0.11); ctx.fillStyle = rgb(c, 1.0, 0.3); ctx.fill();
+            for (let q = 0; q < 6; q++) {
+               let [dx, dy] = P(q * Math.PI / 3, 0.05, 0);
+               circle(x + dx, y + dy, 0.022); ctx.fillStyle = rgb([245, 200, 80]); ctx.fill();
+            }
+         }
+
+         // 2. Mottle the glass: real cathedral glass is uneven in thickness and colour
+         let fbm = makeFbm(rand, [8, 16, 32, 64]);
+         let img = ctx.getImageData(0, 0, S, S);       // getImageData ignores the drawing transform
+         for (let y = 0; y < S; y++) {
+            for (let x = 0; x < S; x++) {
+               let i = 4 * (y * S + x);
+               let f = 0.78 + 0.36 * fbm(x / S, y / S) + (rand() - 0.5) * 0.06;
+               img.data[i]     = Math.min(255, img.data[i] * f);
+               img.data[i + 1] = Math.min(255, img.data[i + 1] * f);
+               img.data[i + 2] = Math.min(255, img.data[i + 2] * f);
+            }
+         }
+         ctx.putImageData(img, 0, 0);
+
+         // 3. Lead lines between the pieces of glass (black, so they give off no light)
+         ctx.strokeStyle = "#050505";
+         ctx.lineJoin = "round";
+         ctx.lineWidth = 0.011;
+         [ROSE.centre, ROSE.innerEnd, ROSE.outerEnd, 0.035].forEach(r => { circle(0, 0, r); ctx.stroke(); });
+         for (let q = 0; q < 4; q++) {
+            let [x, y] = P(q * Math.PI / 2 + Math.PI / 4, 0.075, 0);
+            circle(x, y, 0.055); ctx.stroke();
+         }
+         for (let k = 0; k < ROSE.petals; k++) {
+            let a = k * step;
+            ctx.lineWidth = 0.011;
+            ctx.beginPath();                                       // sector boundary
+            ctx.moveTo(...P(a - step / 2, ROSE.centre, 0));
+            ctx.lineTo(...P(a - step / 2, ROSE.outerEnd, 0));
+            ctx.stroke();
+            for (let c = 0; c < 2; c++) {                          // two pieces cut across each petal
+               let r = 0.29 + 0.27 * rand();
+               ctx.beginPath();
+               ctx.moveTo(...P(a - step / 2, r, 0));
+               ctx.lineTo(...P(a + step / 2, r + (rand() - 0.5) * 0.08, 0));
+               ctx.stroke();
+            }
+            lancet(a, 0.26, 0.58, 0.058); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(...P(a, 0.45, -0.058)); ctx.lineTo(...P(a, 0.45, 0.058));
+            ctx.stroke();
+            let [x, y] = P(a, 0.78, 0);
+            circle(x, y, 0.11); ctx.stroke();
+            ctx.beginPath();                                       // ties from the roundel to the rings
+            ctx.moveTo(...P(a, ROSE.innerEnd, 0)); ctx.lineTo(...P(a, 0.67, 0));
+            ctx.moveTo(...P(a, 0.89, 0)); ctx.lineTo(...P(a, ROSE.outerEnd, 0));
+            ctx.stroke();
+            ctx.lineWidth = 0.006;
+            for (let q = 0; q < 6; q++) {
+               let [dx, dy] = P(q * Math.PI / 3, 0.05, 0);
+               circle(x + dx, y + dy, 0.022); ctx.stroke();
+            }
+         }
+         return cnv;
+      }
+
+      /**
+       * Splits the window into panels and averages the texture over each one. A panel is the central
+       * roundel, one of the 12 petal sectors, or one of the 12 outer-ring sectors. That gives 25 panels.
+       *
+       * For every panel this returns
+       *   colour   - average RGB in 0..1 over its pixels; lead lines count as black, since they block light
+       *   area     - in window-local units squared (pixels / radius^2)
+       *   centroid - average position, in window-local coordinates
+       */
+      function analyseRegions(cnv) {
+         const S = cnv.width, C = S / 2, RP = S / 2 - 4;
+         const step = 2 * Math.PI / ROSE.petals;
+         let data = cnv.getContext("2d").getImageData(0, 0, S, S).data;
+         let count = 1 + 2 * ROSE.petals;
+         let acc = Array.from({ length: count }, () => ({ r: 0, g: 0, b: 0, x: 0, y: 0, n: 0 }));
+         for (let py = 0; py < S; py++) {
+            for (let px = 0; px < S; px++) {
+               let x = (px + 0.5 - C) / RP, y = (C - (py + 0.5)) / RP;    // pixel -> window-local, y up
+               let rho = Math.hypot(x, y);
+               if (rho >= ROSE.outerEnd) continue;
+               let k = ((Math.round(Math.atan2(y, x) / step) % ROSE.petals) + ROSE.petals) % ROSE.petals;
+               let region = rho < ROSE.centre ? 0
+                          : rho < ROSE.innerEnd ? 1 + k
+                          : 1 + ROSE.petals + k;
+               let i = 4 * (py * S + px), a = acc[region];
+               a.r += data[i] / 255; a.g += data[i + 1] / 255; a.b += data[i + 2] / 255;
+               a.x += x; a.y += y; a.n++;
+            }
+         }
+         return acc.map(a => ({ colour: [a.r / a.n, a.g / a.n, a.b / a.n],
+                                area: a.n / (RP * RP),
+                                centroid: [a.x / a.n, a.y / a.n] }));
+      }
+
+      /** Pale limestone for the window's tracery. */
+      function makeLimestoneTexture() {
+         let rand = mulberry32(77);
+         let fbm = makeFbm(rand, [4, 8, 16, 32]);
+         return paintPixels(newCanvas(512, 512), (u, v) => {
+            let t = 0.82 + 0.25 * fbm(u, v) + (rand() - 0.5) * 0.08;
+            return [176 * t, 166 * t, 148 * t];
+         }).canvas;
+      }
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Geometry                                                                             -->
+   <!-- ===================================================================================== -->
+   <script>
+      /** An empty mesh in the nested layout: arrays of small arrays. */
+      function newMesh() {
+         return { vertices: [], colors: [], normals: [], texcoords: [], indices: [] };
+      }
+
+      /** Appends mesh b to mesh a (indices of b are shifted past a's vertices). */
+      function appendMesh(a, b) {
+         let offset = a.vertices.length;
+         a.vertices.push(...b.vertices);
+         a.colors.push(...b.colors);
+         a.normals.push(...b.normals);
+         a.texcoords.push(...b.texcoords);
+         a.indices.push(...b.indices.map(t => t.map(i => i + offset)));
+         return a;
+      }
+
+      /**
+       * Makes every triangle anticlockwise when seen from the side its vertex normals point to,
+       * which back-face culling relies on. Compares each triangle's geometric normal
+       * (p1 - p0) x (p2 - p0) with the average of its vertex normals; swaps two corners if they disagree.
+       * Returns how many triangles had to be flipped (logged, as a check on the generators).
+       */
+      function orientTriangles(mesh) {
+         let flipped = 0;
+         for (let tri of mesh.indices) {
+            let [a, b, c] = tri.map(i => mesh.vertices[i]);
+            let e1 = vec3.subtract([], b, a), e2 = vec3.subtract([], c, a);
+            let g = vec3.cross([], e1, e2);
+            if (vec3.length(g) < 1e-10) continue;     // degenerate triangle (at a pole); nothing to check
+            let n = [0, 0, 0];
+            for (let i of tri) vec3.add(n, n, mesh.normals[i]);
+            if (vec3.dot(g, n) < 0) { [tri[1], tri[2]] = [tri[2], tri[1]]; flipped++; }
+         }
+         return flipped;
+      }
+
+      // ---------- Cubic curves ----------
+      // p(u) = [1 u u^2 u^3] * M * [P0 P1 P2 P3]^T. Multiplying the row vector by M gives the four
+      // blending weights of the control points.
+      const cubicSplineMatrix = [[1, 4, 1, 0], [-3, 0, 3, 0], [3, -6, 3, 0], [-1, 3, -3, 1]].map(r => r.map(x => x / 6));
+      const cubicBezierMatrix = [[1, 0, 0, 0], [-3, 3, 0, 0], [3, -6, 3, 0], [-1, 3, -3, 1]];
+
+      function cubicWeights(M, U) {
+         return [0, 1, 2, 3].map(j => U[0] * M[0][j] + U[1] * M[1][j] + U[2] * M[2][j] + U[3] * M[3][j]);
+      }
+      function cubicPoint(M, P, u) {
+         let w = cubicWeights(M, [1, u, u * u, u * u * u]);
+         return P[0].map((_, d) => w[0] * P[0][d] + w[1] * P[1][d] + w[2] * P[2][d] + w[3] * P[3][d]);
+      }
+      function cubicTangent(M, P, u) {
+         // derivative of [1 u u^2 u^3] is [0 1 2u 3u^2]
+         let w = cubicWeights(M, [0, 1, 2 * u, 3 * u * u]);
+         return P[0].map((_, d) => w[0] * P[0][d] + w[1] * P[1][d] + w[2] * P[2][d] + w[3] * P[3][d]);
+      }
+
+      /**
+       * Samples a uniform cubic B-spline through a list of control points. Points written as
+       * {corner: [r, y]} are repeated three times: a B-spline with a tripled control point passes
+       * exactly through it with a sharp corner (used for the foot edge and the lip).
+       */
+      function bsplineCurve(control, stepsPerSegment) {
+         let P = [];
+         for (let c of control) {
+            if (c.corner) P.push(c.corner, c.corner, c.corner); else P.push(c);
+         }
+         let pts = [];
+         for (let k = 0; k + 3 < P.length; k++) {
+            let seg = [P[k], P[k + 1], P[k + 2], P[k + 3]];
+            let last = (k + 4 === P.length);
+            for (let s = 0; s < stepsPerSegment + (last ? 1 : 0); s++) {
+               let p = cubicPoint(cubicSplineMatrix, seg, s / stepsPerSegment);
+               let prev = pts[pts.length - 1];
+               if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 1e-6) pts.push(p);
+            }
+         }
+         return pts;
+      }
+
+      /**
+       * Surface of revolution ("lathe"): spins a 2D profile of (r, y) points around the y axis.
+       *
+       * Normals: for a profile segment with direction (dr, dy), (dy, -dr) is perpendicular to it in
+       * the (r, y) plane. Traversing the profile so that the solid is on the left (outer wall
+       * upwards, inner wall downwards), this always points out of the material. Rotated by the angle
+       * theta, the 3D normal is (n_r cos theta, n_y, n_r sin theta).
+       * At each profile point the normals of the two neighbouring segments are averaged (smooth
+       * shading), unless they differ by more than CREASE. Then the point is emitted twice with the two
+       * different normals, keeping the edge sharp.
+       *
+       * Texture coordinates: u = theta / 2 pi around; v = arc length along the profile / total length,
+       * so texture is spread evenly along the profile instead of bunching where points are dense.
+       */
+      function lathe(profile, segments, colour) {
+         const CREASE = 40 * Math.PI / 180;
+         let segN = [], segLen = [];
+         for (let j = 0; j + 1 < profile.length; j++) {
+            let dr = profile[j + 1][0] - profile[j][0], dy = profile[j + 1][1] - profile[j][1];
+            let len = Math.hypot(dr, dy);
+            segLen.push(len);
+            segN.push([dy / len, -dr / len]);
+         }
+         let total = segLen.reduce((a, b) => a + b, 0);
+
+         // Build the list of rings: {r, y, n: [nr, ny], v, join}
+         let rings = [], s = 0;
+         for (let j = 0; j < profile.length; j++) {
+            let [r, y] = profile[j];
+            let v = s / total;
+            let nIn = segN[Math.max(0, j - 1)], nOut = segN[Math.min(segN.length - 1, j)];
+            let angle = Math.acos(Math.max(-1, Math.min(1, nIn[0] * nOut[0] + nIn[1] * nOut[1])));
+            if (j > 0 && j < profile.length - 1 && angle > CREASE) {
+               rings.push({ r, y, n: nIn, v, join: true });     // end of the previous smooth piece
+               rings.push({ r, y, n: nOut, v, join: false });   // start of the next one (no band between)
+            } else {
+               let n = [nIn[0] + nOut[0], nIn[1] + nOut[1]];
+               let l = Math.hypot(n[0], n[1]);
+               rings.push({ r, y, n: [n[0] / l, n[1] / l], v, join: true });
+            }
+            if (j < segLen.length) s += segLen[j];
+         }
+
+         let mesh = newMesh();
+         for (let ring of rings) {
+            for (let i = 0; i <= segments; i++) {       // the seam column is duplicated (u = 0 and u = 1)
+               let theta = 2 * Math.PI * i / segments;
+               let c = Math.cos(theta), sn = Math.sin(theta);
+               mesh.vertices.push([ring.r * c, ring.y, ring.r * sn, 1]);
+               mesh.normals.push([ring.n[0] * c, ring.n[1], ring.n[0] * sn, 0]);
+               mesh.colors.push(colour);
+               mesh.texcoords.push([i / segments, ring.v]);
+            }
+         }
+         let stride = segments + 1;
+         for (let j = 1; j < rings.length; j++) {
+            if (!rings[j].join) continue;
+            for (let i = 0; i < segments; i++) {
+               let a0 = (j - 1) * stride + i, a1 = a0 + 1;   // previous ring
+               let b0 = j * stride + i, b1 = b0 + 1;         // this ring
+               mesh.indices.push([a0, b0, b1], [a0, b1, a1]);
+            }
+         }
+         mesh.profileLength = total;
+         return mesh;
+      }
+
+      /**
+       * A tube of the given radius swept along a cubic Bezier curve that lies in the vertical plane
+       * at angle `planeAngle` around the y axis. Control points are given as (r, y) in that plane.
+       * At each step the circle is spanned by N (in-plane normal of the curve) and B (normal of the plane).
+       */
+      function bezierTube(control, planeAngle, radius, steps, sides, colour, vRange) {
+         let er = [Math.cos(planeAngle), 0, Math.sin(planeAngle)];   // radial direction of the plane
+         let eb = [-Math.sin(planeAngle), 0, Math.cos(planeAngle)];  // perpendicular to the plane
+         let mesh = newMesh();
+         for (let s = 0; s <= steps; s++) {
+            let u = s / steps;
+            let p = cubicPoint(cubicBezierMatrix, control, u);
+            let t = cubicTangent(cubicBezierMatrix, control, u);
+            let tl = Math.hypot(t[0], t[1]);
+            let n2 = [t[1] / tl, -t[0] / tl];                         // perpendicular to the tangent, in plane
+            let C = [p[0] * er[0], p[1], p[0] * er[2]];
+            let N = [n2[0] * er[0], n2[1], n2[0] * er[2]];
+            for (let k = 0; k <= sides; k++) {
+               let phi = 2 * Math.PI * k / sides;
+               let d = [0, 1, 2].map(i => Math.cos(phi) * N[i] + Math.sin(phi) * eb[i]);
+               mesh.vertices.push([C[0] + radius * d[0], C[1] + radius * d[1], C[2] + radius * d[2], 1]);
+               mesh.normals.push([d[0], d[1], d[2], 0]);
+               mesh.colors.push(colour);
+               mesh.texcoords.push([k / sides, lerp(vRange[0], vRange[1], u)]);
+            }
+         }
+         let stride = sides + 1;
+         for (let s = 1; s <= steps; s++) {
+            for (let k = 0; k < sides; k++) {
+               let a0 = (s - 1) * stride + k, b0 = s * stride + k;
+               mesh.indices.push([a0, b0, b0 + 1], [a0, b0 + 1, a0 + 1]);
+            }
+         }
+         return mesh;
+      }
+
+      /**
+       * The amphora: a B-spline profile spun into a lathe surface, plus two Bezier-tube handles.
+       * The profile goes from the centre of the foot, up the outside, over the lip, and down the inside
+       * of the neck to close it off, so the vase has wall thickness and no holes.
+       */
+      function amphora() {
+         let control = [
+            { corner: [0.00, 0.00] },
+            { corner: [0.15, 0.00] },                  // foot's bottom edge
+            [0.16, 0.035], [0.12, 0.07], [0.11, 0.11],  // foot
+            [0.16, 0.18], [0.29, 0.32], [0.39, 0.48],   // lower body
+            [0.415, 0.58], [0.37, 0.70], [0.24, 0.80],  // belly and shoulder
+            [0.15, 0.86], [0.13, 0.95], [0.14, 1.03],   // neck
+            { corner: [0.19, 1.09] },                  // lip, outside top edge
+            { corner: [0.15, 1.10] },                  // lip, inside top edge
+            [0.12, 1.02], [0.11, 0.94],                 // inside of the neck
+            { corner: [0.00, 0.90] }                   // closes the neck inside
+         ];
+         let profile = bsplineCurve(control, 10);
+         let body = lathe(profile, 64, [1, 1, 1, 1]);
+
+         // Map heights on the outer wall to texture v, so the texture can put its bands there
+         let arc = [0];
+         for (let j = 1; j < profile.length; j++) {
+            arc.push(arc[j - 1] + Math.hypot(profile[j][0] - profile[j - 1][0], profile[j][1] - profile[j - 1][1]));
+         }
+         let total = arc[arc.length - 1];
+         function vAtHeight(y) {
+            for (let j = 1; j < profile.length; j++) {
+               if (profile[j][1] >= y && profile[j - 1][1] < y) {
+                  let t = (y - profile[j - 1][1]) / (profile[j][1] - profile[j - 1][1]);
+                  return lerp(arc[j - 1], arc[j], t) / total;
+               }
+            }
+            return 1;
+         }
+         let bellyR = Math.max(...profile.map(p => p[0]));
+         let bands = {
+            foot:          vAtHeight(0.13),
+            raysBottom:    vAtHeight(0.16),
+            raysTop:       vAtHeight(0.38),
+            meanderBottom: vAtHeight(0.50),
+            meanderTop:    vAtHeight(0.62),
+            shoulder:      vAtHeight(0.69),
+            neck:          vAtHeight(0.83),
+            // texture pixels per unit around the belly / per unit along the profile
+            aspect: (1024 / (2 * Math.PI * bellyR)) / (512 / total)
+         };
+
+         // Handles: Bezier tubes from the neck out and down to the shoulder. Their texture coordinates
+         // point into the black-glazed part of the texture, so they come out black like the neck.
+         let handleColour = [1, 1, 1, 1];
+         let handleCtrl = [[0.12, 1.00], [0.36, 1.10], [0.44, 0.86], [0.30, 0.74]];
+         let vGlaze = [bands.neck + 0.02, bands.neck + 0.05];
+         appendMesh(body, bezierTube(handleCtrl, 0, 0.032, 28, 14, handleColour, vGlaze));
+         appendMesh(body, bezierTube(handleCtrl, Math.PI, 0.032, 28, 14, handleColour, vGlaze));
+
+         body.bands = bands;
+         body.height = 1.10;
+         return body;
+      }
+
+      /**
+       * The Fabergé egg: an egg-shaped profile, a circle stretched so the lower half is fuller:
+       *   r(t) = R sin t (1 + e cos t),  y(t) = -H cos t,  t from 0 (bottom) to pi (top)
+       */
+      function jewelledEgg() {
+         const R = 0.32, H = 0.42, e = 0.12;
+         let profile = [];
+         for (let i = 0; i <= 64; i++) {
+            let t = Math.PI * i / 64;
+            profile.push([R * Math.sin(t) * (1 + e * Math.cos(t)), -H * Math.cos(t)]);
+         }
+         let mesh = lathe(profile, 64, [1, 1, 1, 1]);
+         let rMax = Math.max(...profile.map(p => p[0]));
+         mesh.aspect = (1024 / (2 * Math.PI * rMax)) / (512 / mesh.profileLength);
+         return mesh;
+      }
+
+      /**
+       * The brilliant-cut emerald from Part 1 (33 flat facets, per-face normals and colours).
+       */
+      function emerald() {
+         let mesh = newMesh();
+         let rand = mulberry32(7);
+         const R = 1.0, g = 0.03, hc = 0.32, rt = 0.57, hp = 0.86;
+         const tableY = g + hc, culetY = -g - hp;
+         const INSIDE = [0, -0.27, 0], TEX_SCALE = 0.45;
+         const PAL = {
+            tableCentre: [0.78, 1.00, 0.86], tableRim: [0.50, 1.00, 0.70],
+            crownHigh: [0.42, 0.98, 0.64], crownLow: [0.17, 0.72, 0.44], girdle: [0.10, 0.46, 0.28],
+            pavHigh: [0.14, 0.66, 0.40], culet: [0.03, 0.24, 0.13]
+         };
+         function facetTint() {
+            let f = 0.86 + 0.24 * rand(), h = (rand() - 0.5) * 0.08;
+            let cl = x => Math.min(1, Math.max(0, x));
+            return c => [cl(c[0] * f + h), cl(c[1] * f), cl(c[2] * f - h), 1];
+         }
+         function addFace(points, cols, centre, centreCol) {
+            let n = vec3.normalize([], vec3.cross([], vec3.subtract([], points[1], points[0]),
+                                                      vec3.subtract([], points[2], points[0])));
+            let centroid = [0, 0, 0];
+            for (let p of points) vec3.add(centroid, centroid, p);
+            vec3.scale(centroid, centroid, 1 / points.length);
+            if (vec3.dot(n, vec3.subtract([], centroid, INSIDE)) < 0) {
+               points = points.slice().reverse(); cols = cols.slice().reverse(); vec3.negate(n, n);
+            }
+            let t = vec3.normalize([], vec3.subtract([], points[1], points[0]));
+            let b = vec3.cross([], n, t);
+            let base = mesh.vertices.length;
+            let push = (p, col) => {
+               mesh.vertices.push([p[0], p[1], p[2], 1]);
+               mesh.normals.push([n[0], n[1], n[2], 0]);
+               mesh.colors.push(col);
+               mesh.texcoords.push([vec3.dot(p, t) * TEX_SCALE + 0.5, vec3.dot(p, b) * TEX_SCALE + 0.5]);
+            };
+            points.forEach((p, i) => push(p, cols[i]));
+            if (centre) {
+               push(centre, centreCol);
+               let c = base + points.length;
+               for (let i = 0; i < points.length; i++) mesh.indices.push([c, base + i, base + (i + 1) % points.length]);
+            } else {
+               for (let i = 1; i < points.length - 1; i++) mesh.indices.push([base, base + i, base + i + 1]);
+            }
+         }
+         const ang = k => k * Math.PI / 4;
+         const gt = k => [R * Math.cos(ang(k)), g, R * Math.sin(ang(k))];
+         const gb = k => [R * Math.cos(ang(k)), -g, R * Math.sin(ang(k))];
+         const tb = k => [rt * Math.cos(ang(k) + Math.PI / 8), tableY, rt * Math.sin(ang(k) + Math.PI / 8)];
+         const culet = [0, culetY, 0];
+         let ring = [0, 1, 2, 3, 4, 5, 6, 7].map(tb);
+         addFace(ring, ring.map(() => [...PAL.tableRim, 1]), [0, tableY, 0], [...PAL.tableCentre, 1]);
+         for (let k = 0; k < 8; k++) {
+            let t = facetTint();
+            addFace([gt(k), gt(k + 1), tb(k)], [t(PAL.crownLow), t(PAL.crownLow), t(PAL.crownHigh)]);
+            t = facetTint();
+            addFace([tb(k), gt(k + 1), tb(k + 1)], [t(PAL.crownHigh), t(PAL.crownLow), t(PAL.crownHigh)]);
+            t = facetTint();
+            addFace([gb(k), gb(k + 1), gt(k + 1), gt(k)], [t(PAL.girdle), t(PAL.girdle), t(PAL.girdle), t(PAL.girdle)]);
+            t = facetTint();
+            addFace([gb(k + 1), gb(k), culet], [t(PAL.pavHigh), t(PAL.pavHigh), t(PAL.culet)]);
+         }
+         mesh.centreY = (tableY + culetY) / 2;
+         return mesh;
+      }
+
+      /**
+       * Axis-aligned box from (x0,y0,z0) to (x1,y1,z1), 4 vertices per face so each face has its own
+       * normal and texture coordinates (scaled by the face's size, so marble is not stretched).
+       */
+      function box(x0, y0, z0, x1, y1, z1, texScale) {
+         let mesh = newMesh();
+         let faces = [
+            { n: [ 1, 0, 0], c: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], s: [z1 - z0, y1 - y0] },
+            { n: [-1, 0, 0], c: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], s: [z1 - z0, y1 - y0] },
+            { n: [0,  1, 0], c: [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], s: [x1 - x0, z1 - z0] },
+            { n: [0, -1, 0], c: [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], s: [x1 - x0, z1 - z0] },
+            { n: [0, 0,  1], c: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], s: [x1 - x0, y1 - y0] },
+            { n: [0, 0, -1], c: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], s: [x1 - x0, y1 - y0] }
+         ];
+         faces.forEach((f, fi) => {
+            let base = mesh.vertices.length;
+            let uv = [[0, 0], [1, 0], [1, 1], [0, 1]];
+            f.c.forEach((p, i) => {
+               mesh.vertices.push([...p, 1]);
+               mesh.normals.push([...f.n, 0]);
+               mesh.colors.push([1, 1, 1, 1]);
+               // offset each face differently so neighbouring faces do not show the same veins
+               mesh.texcoords.push([uv[i][0] * f.s[0] * texScale + 0.37 * fi, uv[i][1] * f.s[1] * texScale + 0.21 * fi]);
+            });
+            mesh.indices.push([base, base + 1, base + 2], [base, base + 2, base + 3]);
+         });
+         return mesh;
+      }
+
+      /** A flat rectangle in the xy plane facing +z, centred at the origin; placed by a model matrix. */
+      function quad(width, height, uRepeat, vRepeat, colour) {
+         let w = width / 2, h = height / 2;
+         return {
+            vertices:  [[-w, -h, 0, 1], [w, -h, 0, 1], [w, h, 0, 1], [-w, h, 0, 1]],
+            normals:   [[0, 0, 1, 0], [0, 0, 1, 0], [0, 0, 1, 0], [0, 0, 1, 0]],
+            colors:    [colour, colour, colour, colour],
+            texcoords: [[0, 0], [uRepeat, 0], [uRepeat, vRepeat], [0, vRepeat]],
+            indices:   [[0, 1, 2], [0, 2, 3]]
+         };
+      }
+
+      /** Small UV sphere for the light's visible marker (latitude/longitude grid). */
+      function uvSphere(radius, slices, stacks) {
+         let mesh = newMesh();
+         for (let i = 0; i <= stacks; i++) {
+            let phi = Math.PI * i / stacks;
+            for (let j = 0; j <= slices; j++) {
+               let theta = 2 * Math.PI * j / slices;
+               let n = [Math.sin(phi) * Math.cos(theta), Math.cos(phi), Math.sin(phi) * Math.sin(theta)];
+               mesh.vertices.push([radius * n[0], radius * n[1], radius * n[2], 1]);
+               mesh.normals.push([...n, 0]);
+               mesh.colors.push([1, 1, 1, 1]);
+               mesh.texcoords.push([j / slices, 1 - i / stacks]);
+            }
+         }
+         for (let i = 0; i < stacks; i++) {
+            for (let j = 0; j < slices; j++) {
+               let a = i * (slices + 1) + j, b = a + slices + 1;
+               mesh.indices.push([a, b, a + 1], [a + 1, b, b + 1]);
+            }
+         }
+         return mesh;
+      }
+
+      /**
+       * Unit disc in the xy plane at height z, facing +z: a fan of triangles around the centre.
+       * Texture coordinates are a planar projection, (x + 1) / 2 and (y + 1) / 2, so the square
+       * stained-glass texture maps onto the disc undistorted (the window is flat).
+       */
+      function disc(segments, z) {
+         let mesh = newMesh();
+         mesh.vertices.push([0, 0, z, 1]);
+         mesh.normals.push([0, 0, 1, 0]);
+         mesh.colors.push([1, 1, 1, 1]);
+         mesh.texcoords.push([0.5, 0.5]);
+         for (let i = 0; i <= segments; i++) {
+            let a = 2 * Math.PI * i / segments, x = Math.cos(a), y = Math.sin(a);
+            mesh.vertices.push([x, y, z, 1]);
+            mesh.normals.push([0, 0, 1, 0]);
+            mesh.colors.push([1, 1, 1, 1]);
+            mesh.texcoords.push([(x + 1) / 2, (y + 1) / 2]);
+         }
+         for (let i = 0; i < segments; i++) mesh.indices.push([0, 1 + i, 2 + i]);
+         return mesh;
+      }
+
+      /**
+       * Applies matrix M to a mesh in place. Normals are transformed by the normal matrix, the inverse
+       * transpose of M, and re-normalised, so they stay perpendicular to the transformed surface.
+       */
+      function transformMesh(mesh, M) {
+         let normalMatrix = mat4.transpose(mat4.create(), mat4.invert(mat4.create(), M));
+         mesh.vertices = mesh.vertices.map(p => Array.from(vec4.transformMat4(vec4.create(), p, M)));
+         mesh.normals = mesh.normals.map(n => {
+            let t = vec4.transformMat4(vec4.create(), n, normalMatrix);
+            let l = Math.hypot(t[0], t[1], t[2]);
+            return [t[0] / l, t[1] / l, t[2] / l, 0];
+         });
+         return mesh;
+      }
+
+      /**
+       * The window's stone tracery in window-local units (radius 1), standing out of the wall along +z:
+       * an outer frame, rings around the petals and the central roundel, and twelve spokes between petals.
+       * Each ring is a lathe surface with a rectangular cross-section. lathe() spins around y, so the
+       * result is rotated +90 degrees about x to point its axis out of the wall: (x, y, z) -> (x, -z, y).
+       */
+      function roseTracery() {
+         let mesh = newMesh();
+         let yToZ = mat4.fromXRotation(mat4.create(), Math.PI / 2);
+         function ring(ri, ro, depth) {
+            // Cross-section traversed with the stone on the left (as lathe() expects): up the outer face,
+            // across the front, down the inner face, back along the wall. The 90 degree corners exceed
+            // lathe()'s crease angle, so every face keeps a flat normal.
+            return transformMesh(lathe([[ro, 0], [ro, depth], [ri, depth], [ri, 0], [ro, 0]], 96, [1, 1, 1, 1]), yToZ);
+         }
+         appendMesh(mesh, ring(0.93, 1.08, 0.10));
+         appendMesh(mesh, ring(ROSE.innerEnd - 0.02, ROSE.innerEnd + 0.02, 0.07));
+         appendMesh(mesh, ring(ROSE.centre - 0.02, ROSE.centre + 0.02, 0.07));
+         const step = 2 * Math.PI / ROSE.petals;
+         for (let k = 0; k < ROSE.petals; k++) {
+            // A thin bar along +x, rotated about z onto the boundary between two petals
+            let spoke = box(ROSE.centre, -0.018, 0, 0.94, 0.018, 0.07, 3);
+            appendMesh(mesh, transformMesh(spoke, mat4.fromZRotation(mat4.create(), k * step + step / 2)));
+         }
+         return mesh;
+      }
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Shaders                                                                              -->
+   <!-- ===================================================================================== -->
+   <script>
+      // ----- Lit objects -----
+      // The vertex shader moves positions and normals into eye coordinates (camera at the origin,
+      // looking down -z). Lighting is then computed per fragment in the fragment shader.
+      const litVert = `
+         attribute vec4 aPosition;
+         attribute vec4 aColor;
+         attribute vec4 aNormal;
+         attribute vec2 aTexCoord;
+
+         uniform mat4 uModelMatrix;
+         uniform mat4 uViewMatrix;
+         uniform mat4 uProjectionMatrix;
+         uniform mat4 uNormalMatrix;      // (view * model)^-1 transposed
+
+         varying vec3 vPosEye;
+         varying vec3 vNormalEye;
+         varying vec4 vColor;
+         varying vec2 vTexCoord;
+
+         void main() {
+            vec4 posEye = uViewMatrix * uModelMatrix * aPosition;
+            vPosEye = posEye.xyz;
+            vNormalEye = (uNormalMatrix * aNormal).xyz;
+            vColor = aColor;
+            vTexCoord = aTexCoord;
+            gl_Position = uProjectionMatrix * posEye;
+         }
+      `;
+
+      // The fragment shader evaluates the Phong reflection model at every fragment, using
+      // the normal interpolated across the triangle. Interpolating normals instead of colours is
+      // Phong shading, which keeps highlights round and smooth on the curved exhibits.
+      //
+      //   I = k_a (L_a + I_a)  +  1/(a + b d + c d^2) * ( k_d L_d max(l.n, 0) + k_s L_s max(r.v, 0)^alpha )
+      //
+      //   n = unit surface normal         l = unit vector from the surface to the light
+      //   v = unit vector to the viewer   r = 2 (l.n) n - l, the mirror reflection of l
+      //   d = distance to the light       a, b, c = constant, linear and quadratic attenuation
+      //   k_a, k_d = surface colour (texture * vertex colour) times the material's ambient/diffuse factors
+      //   k_s, alpha = the material's specular colour and shininess
+      //   L_a, L_d, L_s = the light's ambient, diffuse and specular colour (its illumination matrix)
+      //   I_a = global ambient light
+      const litFrag = `
+         #ifdef GL_FRAGMENT_PRECISION_HIGH
+         precision highp float;
+         #else
+         precision mediump float;
+         #endif
+
+         // Number of virtual point lights standing in for the window (substituted from JavaScript;
+         // GLSL ES 1.00 needs loop bounds and array sizes to be constants)
+         #define NUM_VPL __NUM_VPL__
+
+         varying vec3 vPosEye;
+         varying vec3 vNormalEye;
+         varying vec4 vColor;
+         varying vec2 vTexCoord;
+
+         uniform sampler2D uTexture;
+
+         uniform vec3 uLightPosEye;       // light position in eye coordinates
+         uniform vec3 uLightAmbient;      // L_a
+         uniform vec3 uLightDiffuse;      // L_d
+         uniform vec3 uLightSpecular;     // L_s
+         uniform vec3 uGlobalAmbient;     // I_a
+         uniform vec3 uAttenuation;       // (a, b, c)
+
+         uniform float uKa;               // material: ambient factor
+         uniform float uKd;               // material: diffuse factor
+         uniform vec3  uKs;               // material: specular colour
+         uniform float uShininess;        // material: alpha
+         uniform vec3  uEmission;         // light given off by the surface itself (the orb)
+
+         uniform vec4 uSwitches;          // ambient, diffuse, specular, attenuation on (1) or off (0)
+         uniform bool uShowNormals;
+
+         // ----- The rose window -----
+         uniform vec3  uVplPosEye[NUM_VPL];   // each panel's virtual point light, in eye coordinates
+         uniform vec3  uVplColour[NUM_VPL];   // panel colour * area share * window power * backlight
+         uniform vec3  uWindowNormalEye;      // the direction the window faces (into the room)
+         uniform vec3  uVplAttenuation;       // (a, b, c) for the window's lights
+         uniform float uWindowOn;             // 1 = window lights the room, 0 = it only glows
+         uniform float uEmissive;             // 1 for the stained glass: its texture is emitted light
+         uniform float uEmissionStrength;     // how bright the glass itself looks
+         uniform vec2  uMoonPos;              // moon position behind the window, window-local units
+         uniform float uMoonAmount;           // 0 = even backlight, 1 = moonlight sweep
+
+         // Brightness of the light behind the glass at window-local point p ([-1, 1]^2). A dim base
+         // level plus a soft Gaussian spot where the moon is. Must match backlight() in the JavaScript,
+         // which uses the same formula to set each panel light's strength.
+         float backlight(vec2 p) {
+            vec2 d = p - uMoonPos;
+            float moon = 0.45 + 1.2 * exp(-dot(d, d) / 0.3);
+            return mix(1.0, moon, uMoonAmount);
+         }
+
+         // Diffuse + specular light from one light (Phong reflection model).
+         //   l = unit vector to the light, Ld / Ls = its diffuse / specular colour
+         vec3 phong(vec3 l, vec3 n, vec3 v, vec3 surface, vec3 Ld, vec3 Ls) {
+            float lambert = max(dot(l, n), 0.0);
+            vec3 r = 2.0 * dot(l, n) * n - l;          // mirror reflection of l about n
+            // No highlight on surfaces facing away from the light
+            float spec = lambert > 0.0 ? pow(max(dot(r, v), 0.0), uShininess) : 0.0;
+            return uSwitches.y * uKd * surface * Ld * lambert
+                 + uSwitches.z * uKs * Ls * spec;
+         }
+
+         void main() {
+            vec3 surface = texture2D(uTexture, vTexCoord).rgb * vColor.rgb;
+
+            // Interpolated normals are shorter than unit length, so re-normalise
+            vec3 n = normalize(vNormalEye);
+            vec3 v = normalize(-vPosEye);              // the camera sits at the eye-space origin
+
+            // --- The orb (point light), exactly as in Part 2 ---
+            vec3 toLight = uLightPosEye - vPosEye;
+            float d = length(toLight);
+            vec3 l = toLight / d;
+            float attenuation = 1.0 / (uAttenuation.x + uAttenuation.y * d + uAttenuation.z * d * d);
+            attenuation = mix(1.0, attenuation, uSwitches.w);
+
+            vec3 colour = uEmission
+                        + uSwitches.x * uKa * surface * (uLightAmbient + uGlobalAmbient)
+                        + attenuation * phong(l, n, v, surface, uLightDiffuse, uLightSpecular);
+
+            // --- The rose window: an area light approximated by NUM_VPL coloured point lights ---
+            vec3 windowLight = vec3(0.0);
+            for (int i = 0; i < NUM_VPL; i++) {
+               vec3 toVpl = uVplPosEye[i] - vPosEye;
+               float dist = length(toVpl);
+               vec3 lk = toVpl / dist;
+               // The glass emits like a Lambertian surface: strongest along the window's normal,
+               // falling with the cosine of the angle away from it, nothing along the wall itself
+               float emitCos = max(dot(uWindowNormalEye, -lk), 0.0);
+               float att = 1.0 / (uVplAttenuation.x + uVplAttenuation.y * dist + uVplAttenuation.z * dist * dist);
+               att = mix(1.0, att, uSwitches.w);
+               windowLight += emitCos * att * phong(lk, n, v, surface, uVplColour[i], uVplColour[i]);
+            }
+            colour += uWindowOn * windowLight;
+
+            // --- Light emitted by the glass itself: its own colour, brightened by the backlight ---
+            // vTexCoord * 2 - 1 turns the texture coordinate back into window-local coordinates
+            colour += uEmissive * uEmissionStrength * surface * backlight(vTexCoord * 2.0 - 1.0);
+
+            if (uShowNormals) colour = n * 0.5 + 0.5;
+            gl_FragColor = vec4(colour, 1.0);
+         }
+      `;
+
+      // ----- Glow sprite around the light -----
+      // A square that always faces the camera (built in eye coordinates around the light's position),
+      // drawn with additive blending. The fragment shader fades it out with distance from the centre.
+      const glowVert = `
+         attribute vec2 aCorner;
+         uniform mat4 uProjectionMatrix;
+         uniform vec3 uCentreEye;
+         uniform float uSize;
+         varying vec2 vCorner;
+         void main() {
+            vCorner = aCorner;
+            gl_Position = uProjectionMatrix * vec4(uCentreEye + vec3(aCorner * uSize, 0.0), 1.0);
+         }
+      `;
+      const glowFrag = `
+         precision mediump float;
+         varying vec2 vCorner;
+         uniform vec3 uColour;
+         void main() {
+            float r = length(vCorner);
+            float glow = pow(max(1.0 - r, 0.0), 3.0);
+            gl_FragColor = vec4(uColour * glow, 1.0);
+         }
+      `;
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Scene, camera, light and animation                                                   -->
+   <!-- ===================================================================================== -->
+   <script>
+      var canvas = document.getElementById("gl-canvas");
+      var gl = canvas.getContext("webgl", { alpha: false, antialias: true });
+
+      function fail(message) {
+         document.body.innerHTML = `<p class="error">${message}</p>`;
+         throw new Error(message);
+      }
+      if (!gl) fail("WebGL is not available in this browser.");
+      if (typeof mat4 === "undefined") fail("glMatrix did not load (the page needs internet access for the CDN).");
+      anisotropyExt = gl.getExtension("EXT_texture_filter_anisotropic");
+
+      // Each virtual point light (VPL) uses two uniform vectors in the fragment shader (position and
+      // colour). Use 25 (centre, 12 petals, 12 outer panels).
+      const NUM_VPL = 25;
+
+      let litProgram, glowProgram;
+      try {
+         litProgram = createProgram(litVert, litFrag.replace("__NUM_VPL__", String(NUM_VPL)));
+         glowProgram = createProgram(glowVert, glowFrag);
+      } catch (e) { fail(e.message); }
+
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+
+      // ---------- Materials ----------
+      // ka/kd scale the surface colour; ks is the specular colour; shininess is alpha (100-500
+      // for metals, below 100 for broad highlights).
+      const MATERIALS = {
+         emerald: { ka: 1.0, kd: 0.95, ks: [0.85, 1.0, 0.9],  shininess: 140 },
+         amphora: { ka: 1.0, kd: 1.0,  ks: [0.12, 0.10, 0.08], shininess: 10 },
+         egg:     { ka: 1.0, kd: 1.0,  ks: [1.0, 0.86, 0.6],  shininess: 70 },
+         marble:  { ka: 1.0, kd: 0.9,  ks: [0.35, 0.35, 0.35], shininess: 45 },
+         parquet: { ka: 1.0, kd: 1.0,  ks: [0.22, 0.18, 0.14], shininess: 28 },
+         plaster: { ka: 1.0, kd: 1.0,  ks: [0.02, 0.02, 0.02], shininess: 4 },
+         // The glass reflects little (it mostly transmits), but its smooth surface still mirrors the orb
+         glass:   { ka: 0.0, kd: 0.05, ks: [0.5, 0.5, 0.5],   shininess: 90, emissive: 1 },
+         stone:   { ka: 1.0, kd: 0.6,  ks: [0.06, 0.06, 0.05], shininess: 10 },
+         orb:     { ka: 0.0, kd: 0.0,  ks: [0, 0, 0], shininess: 1, emission: [1.0, 0.93, 0.8] }
+      };
+
+      // ---------- Room: floor, three walls and ceiling, placed by model matrices ----------
+      const ROOM = { halfWidth: 6, back: -3.2, front: 9.0, height: 5 };
+      let roomDepth = ROOM.front - ROOM.back, roomMidZ = (ROOM.front + ROOM.back) / 2;
+
+      let parquetTex = createTexture(makeParquetTexture());
+      let wallTex    = createTexture(makePlasterTexture([96, 30, 34], 11, true));
+      let ceilingTex = createTexture(makePlasterTexture([40, 38, 40], 12, false));
+      let marbleTex  = createTexture(makeMarbleTexture());
+
+      function placed(translation, rotate) {
+         let M = mat4.create();
+         mat4.translate(M, M, translation);
+         if (rotate) rotate(M);
+         return M;
+      }
+      let objects = [];
+      function addStatic(mesh, texture, material, M) {
+         orientTriangles(mesh);
+         objects.push({ buffers: initObject(mesh, texture), material, model: () => M });
+      }
+      const W2 = ROOM.halfWidth * 2, white = [1, 1, 1, 1];
+      addStatic(quad(W2, roomDepth, W2 / 1.6, roomDepth / 1.6, white), parquetTex, MATERIALS.parquet,
+                placed([0, 0, roomMidZ], M => mat4.rotateX(M, M, -Math.PI / 2)));                 // floor
+      addStatic(quad(W2, ROOM.height, W2 / 3, 1, white), wallTex, MATERIALS.plaster,
+                placed([0, ROOM.height / 2, ROOM.back]));                                           // back wall
+      addStatic(quad(roomDepth, ROOM.height, roomDepth / 3, 1, white), wallTex, MATERIALS.plaster,
+                placed([-ROOM.halfWidth, ROOM.height / 2, roomMidZ], M => mat4.rotateY(M, M, Math.PI / 2)));  // left
+      addStatic(quad(roomDepth, ROOM.height, roomDepth / 3, 1, white), wallTex, MATERIALS.plaster,
+                placed([ROOM.halfWidth, ROOM.height / 2, roomMidZ], M => mat4.rotateY(M, M, -Math.PI / 2))); // right
+      addStatic(quad(W2, roomDepth, W2 / 4, roomDepth / 4, white), ceilingTex, MATERIALS.plaster,
+                placed([0, ROOM.height, roomMidZ], M => mat4.rotateX(M, M, Math.PI / 2)));          // ceiling
+
+      // ---------- Exhibits and their plinths ----------
+      // Bobbing: y(t) = restY + A sin(2 pi t / T + phi). Each exhibit has its own amplitude A (units),
+      // period T (seconds) and phase phi (radians), so they never move in step.
+      let amphoraMesh = amphora();
+      let eggMesh = jewelledEgg();
+      let emeraldMesh = emerald();
+
+      const EXHIBITS = [
+         { name: "Amphora",      x: -2.1, z: -0.3, restY: 1.22, A: 0.10, T: 4.2, phi: 0.0,
+           spin: -0.12, scale: 0.85, offsetY: 0,
+           mesh: amphoraMesh, texture: createTexture(makeAmphoraTexture(amphoraMesh.bands)), material: MATERIALS.amphora },
+         { name: "Emerald",      x:  0.0, z: -0.8, restY: 1.58, A: 0.16, T: 2.7, phi: 1.1,
+           spin: 0.6, scale: 0.34, offsetY: -emeraldMesh.centreY,
+           mesh: emeraldMesh, texture: createTexture(makeEmeraldTexture(512)), material: MATERIALS.emerald },
+         { name: "Fabergé egg",  x:  2.1, z: -0.3, restY: 1.62, A: 0.07, T: 3.4, phi: 2.3,
+           spin: 0.25, scale: 0.85, offsetY: 0,
+           mesh: eggMesh, texture: createTexture(makeEggTexture(eggMesh.aspect)), material: MATERIALS.egg }
+      ];
+
+      function bob(ex, t) {
+         return ex.restY + ex.A * Math.sin(2 * Math.PI * t / ex.T + ex.phi);
+      }
+
+      const PLINTH = { half: 0.42, height: 1.0 };
+      for (let ex of EXHIBITS) {
+         let flips = orientTriangles(ex.mesh);
+         if (flips) console.log(`${ex.name}: ${flips} triangles re-oriented`);
+         objects.push({
+            buffers: initObject(ex.mesh, ex.texture),
+            material: ex.material,
+            model: t => {
+               let M = mat4.create();
+               mat4.translate(M, M, [ex.x, bob(ex, t), ex.z]);   // 3. place and bob
+               mat4.rotateY(M, M, ex.spin * t);                  // 2. slow turn
+               mat4.scale(M, M, [ex.scale, ex.scale, ex.scale]); // 1. size, after centring
+               mat4.translate(M, M, [0, ex.offsetY, 0]);
+               return M;
+            }
+         });
+         // Plinth: a marble block with a slightly wider top slab
+         let plinth = box(-PLINTH.half, 0, -PLINTH.half, PLINTH.half, PLINTH.height - 0.05, PLINTH.half, 0.9);
+         appendMesh(plinth, box(-PLINTH.half - 0.04, PLINTH.height - 0.05, -PLINTH.half - 0.04,
+                                 PLINTH.half + 0.04, PLINTH.height, PLINTH.half + 0.04, 0.9));
+         addStatic(plinth, marbleTex, MATERIALS.marble, placed([ex.x, 0, ex.z]));
+      }
+
+      // ---------- The rose window ----------
+      const WINDOW = {
+         centre: [0, 3.25, ROOM.back],
+         radius: 1.35,
+         emission: 2.0,                   // brightness of the glass itself
+         power: 30.0,                     // total light the window sends into the room
+         attenuation: [1.0, 0.0, 0.35],   // a, b, c for the window's lights (quadratic: nearer panels dominate)
+         moonPeriod: 24                   // seconds for the moon to drift across and back
+      };
+      let roseCanvas = makeRoseWindowTexture();
+      let regions = analyseRegions(roseCanvas);
+      let totalArea = regions.reduce((s, r) => s + r.area, 0);
+
+      // Window-local units -> world: scale by the radius, move to the centre (on the back wall)
+      let windowModel = mat4.create();
+      mat4.translate(windowModel, windowModel, WINDOW.centre);
+      mat4.scale(windowModel, windowModel, [WINDOW.radius, WINDOW.radius, WINDOW.radius]);
+      addStatic(disc(128, 0.003), createTexture(roseCanvas), MATERIALS.glass, windowModel);
+      addStatic(roseTracery(), createTexture(makeLimestoneTexture()), MATERIALS.stone, windowModel);
+
+      // One virtual point light per panel, at the panel's centroid, slightly in front of the glass
+      // (so it is not exactly in the wall's plane)
+      let vpls = regions.map(r => ({
+         local:  r.centroid,
+         world:  [WINDOW.centre[0] + WINDOW.radius * r.centroid[0],
+                  WINDOW.centre[1] + WINDOW.radius * r.centroid[1],
+                  WINDOW.centre[2] + 0.05],
+         colour: r.colour,
+         weight: r.area / totalArea       // bigger panels send more light; the weights add up to 1
+      }));
+
+      // The moon behind the glass drifts left and right across the window, a little above the centre
+      function moonPosition(t) {
+         let a = 2 * Math.PI * t / WINDOW.moonPeriod;
+         return [1.6 * Math.sin(a), 0.2 + 0.25 * Math.cos(2 * a)];
+      }
+      // Backlight brightness at window-local point p. Same formula as backlight() in the fragment
+      // shader, so each panel's light into the room matches how bright that panel looks.
+      function backlight(p, moon, amount) {
+         let dx = p[0] - moon[0], dy = p[1] - moon[1];
+         return lerp(1.0, 0.45 + 1.2 * Math.exp(-(dx * dx + dy * dy) / 0.3), amount);
+      }
+
+      // Per-frame VPL uniforms. Positions go to eye coordinates like every other lighting vector.
+      // Colour = panel colour x area share x window power x backlight at the panel's centroid
+      // (the centroid value stands in for the panel's average backlight).
+      let vplPosEye = new Float32Array(3 * NUM_VPL), vplColour = new Float32Array(3 * NUM_VPL);
+      function updateWindowLights(V, moon, amount) {
+         vpls.forEach((p, i) => {
+            let e = vec4.transformMat4(vec4.create(), [...p.world, 1], V);
+            vplPosEye.set([e[0], e[1], e[2]], 3 * i);
+            let s = p.weight * WINDOW.power * backlight(p.local, moon, amount);
+            vplColour.set([p.colour[0] * s, p.colour[1] * s, p.colour[2] * s], 3 * i);
+         });
+      }
+
+      // ---------- The point light ----------
+      // A warm orb that circles the three exhibits on an ellipse, rising and falling as it goes.
+      // It passes close to the camera and close to the back wall, so the falloff is easy to see.
+      const LIGHT = {
+         diffuse:  [1.0, 0.86, 0.66].map(c => c * 2.4),   // L_d
+         specular: [1.0, 0.92, 0.80].map(c => c * 2.0),   // L_s
+         ambient:  [0.035, 0.03, 0.025],                  // L_a
+         globalAmbient: [0.10, 0.10, 0.12],               // I_a: faint night-time fill
+         attenuation: [1.0, 0.18, 0.12],                  // a, b, c
+         period: 16                                       // seconds per loop
+      };
+      function orbPosition(t) {
+         let theta = 2 * Math.PI * t / LIGHT.period;
+         return [2.7 * Math.cos(theta),
+                 2.15 + 0.35 * Math.sin(2 * theta + 0.5),
+                 -0.55 + 1.7 * Math.sin(theta)];
+      }
+      let orbMesh = uvSphere(0.06, 16, 10);
+      orientTriangles(orbMesh);
+      let orbBuffers = initObject(orbMesh, createSolidTexture([255, 255, 255, 255]));
+
+      let glowBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, glowBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
+
+      // ---------- Camera ----------
+      // Perspective projection with a 50 degree vertical field of view. The aspect ratio follows the
+      // window; near/far planes at 0.1 and 40 enclose the whole room. The eye orbits a target point
+      // between the exhibits; dragging changes azimuth/elevation, the wheel changes distance.
+      const CAMERA = { fov: 50 * Math.PI / 180, near: 0.1, far: 40, target: [0, 1.35, -0.6],
+                       distance: 7.4, azimuth: 0, elevation: 9 * Math.PI / 180 };
+      let cam = { distance: CAMERA.distance, azimuth: CAMERA.azimuth, elevation: CAMERA.elevation };
+      function eyePosition() {
+         return [CAMERA.target[0] + cam.distance * Math.cos(cam.elevation) * Math.sin(cam.azimuth),
+                 CAMERA.target[1] + cam.distance * Math.sin(cam.elevation),
+                 CAMERA.target[2] + cam.distance * Math.cos(cam.elevation) * Math.cos(cam.azimuth)];
+      }
+
+      // ---------- Uniform locations ----------
+      const U = {};
+      ["uModelMatrix", "uViewMatrix", "uProjectionMatrix", "uNormalMatrix", "uLightPosEye", "uLightAmbient",
+       "uLightDiffuse", "uLightSpecular", "uGlobalAmbient", "uAttenuation", "uKa", "uKd", "uKs", "uShininess",
+       "uEmission", "uSwitches", "uShowNormals", "uWindowNormalEye", "uVplAttenuation", "uWindowOn", "uEmissive",
+       "uEmissionStrength", "uMoonPos", "uMoonAmount"].forEach(n => U[n] = gl.getUniformLocation(litProgram, n));
+      U.uVplPosEye = gl.getUniformLocation(litProgram, "uVplPosEye[0]");
+      U.uVplColour = gl.getUniformLocation(litProgram, "uVplColour[0]");
+      const G = {};
+      ["uProjectionMatrix", "uCentreEye", "uSize", "uColour"].forEach(n => G[n] = gl.getUniformLocation(glowProgram, n));
+      let aCorner = gl.getAttribLocation(glowProgram, "aCorner");
+
+      function setMaterial(m) {
+         gl.uniform1f(U.uKa, m.ka);
+         gl.uniform1f(U.uKd, m.kd);
+         gl.uniform3fv(U.uKs, m.ks);
+         gl.uniform1f(U.uShininess, m.shininess);
+         gl.uniform3fv(U.uEmission, m.emission || [0, 0, 0]);
+         gl.uniform1f(U.uEmissive, m.emissive || 0);
+      }
+
+      // ---------- Interaction ----------
+      let paused = false, showNormals = false;
+      let windowOn = 1, moonAmount = 1, showVpls = false, orbOn = 1;
+      let switches = [1, 1, 1, 1];
+      const SWITCH_NAMES = ["ambient", "diffuse", "specular", "attenuation"];
+      function updateStatus() {
+         let flags = [];
+         if (paused) flags.push("paused");
+         if (showNormals) flags.push("normals view");
+         switches.forEach((s, i) => { if (!s) flags.push(SWITCH_NAMES[i] + " off"); });
+         if (!windowOn) flags.push("window light off");
+         if (!orbOn) flags.push("orb off");
+         if (!moonAmount) flags.push("moonlight off");
+         if (showVpls) flags.push("point lights shown");
+         document.getElementById("status").textContent = flags.join(" · ");
+      }
+      window.addEventListener("keydown", e => {
+         let k = e.key.toLowerCase();
+         if (k === " ") { paused = !paused; e.preventDefault(); }
+         else if (k === "n") showNormals = !showNormals;
+         else if (k >= "1" && k <= "4") switches[+k - 1] = 1 - switches[+k - 1];
+         else if (k === "w") windowOn = 1 - windowOn;
+         else if (k === "m") moonAmount = 1 - moonAmount;
+         else if (k === "v") showVpls = !showVpls;
+         else if (k === "o") orbOn = 1 - orbOn;
+         else if (k === "h") document.body.classList.toggle("panel-hidden");
+         else if (k === "r") { cam = { distance: CAMERA.distance, azimuth: CAMERA.azimuth, elevation: CAMERA.elevation }; }
+         else return;
+         updateStatus();
+      });
+      let drag = null;
+      canvas.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY }; canvas.setPointerCapture(e.pointerId); });
+      canvas.addEventListener("pointerup", () => { drag = null; });
+      canvas.addEventListener("pointermove", e => {
+         if (!drag) return;
+         cam.azimuth   = Math.max(-0.75, Math.min(0.75, cam.azimuth - (e.clientX - drag.x) * 0.005));
+         cam.elevation = Math.max(0.02, Math.min(1.0, cam.elevation + (e.clientY - drag.y) * 0.005));
+         drag = { x: e.clientX, y: e.clientY };
+      });
+      canvas.addEventListener("wheel", e => {
+         cam.distance = Math.max(3.5, Math.min(9.0, cam.distance * (1 + Math.sign(e.deltaY) * 0.08)));
+         e.preventDefault();
+      }, { passive: false });
+
+      // ---------- Render loop ----------
+      let simTime = 0, last = null;
+      let P = mat4.create(), V = mat4.create(), MV = mat4.create(), N = mat4.create();
+
+      function render(now) {
+         let dt = last === null ? 0 : Math.min(0.1, (now - last) / 1000);
+         last = now;
+         if (!paused) simTime += dt;
+
+         glInit();
+         mat4.perspective(P, CAMERA.fov, canvas.width / canvas.height, CAMERA.near, CAMERA.far);
+         mat4.lookAt(V, eyePosition(), CAMERA.target, [0, 1, 0]);
+
+         // Light position: world -> eye coordinates, so all lighting vectors live in one space
+         let lightWorld = orbPosition(simTime);
+         let lightEye = vec4.transformMat4([], [...lightWorld, 1], V);
+
+         gl.useProgram(litProgram);
+         gl.uniformMatrix4fv(U.uProjectionMatrix, false, P);
+         gl.uniformMatrix4fv(U.uViewMatrix, false, V);
+         gl.uniform3fv(U.uLightPosEye, lightEye.slice(0, 3));
+         // With the orb switched off (O), its contribution is scaled to zero
+         gl.uniform3fv(U.uLightAmbient, LIGHT.ambient.map(c => c * orbOn));
+         gl.uniform3fv(U.uLightDiffuse, LIGHT.diffuse.map(c => c * orbOn));
+         gl.uniform3fv(U.uLightSpecular, LIGHT.specular.map(c => c * orbOn));
+         gl.uniform3fv(U.uGlobalAmbient, LIGHT.globalAmbient);
+         gl.uniform3fv(U.uAttenuation, LIGHT.attenuation);
+         gl.uniform4fv(U.uSwitches, switches);
+         gl.uniform1i(U.uShowNormals, showNormals ? 1 : 0);
+
+         // Rose window: moon position, VPL positions and colours for this frame
+         let moon = moonPosition(simTime);
+         updateWindowLights(V, moon, moonAmount);
+         gl.uniform3fv(U.uVplPosEye, vplPosEye);
+         gl.uniform3fv(U.uVplColour, vplColour);
+         gl.uniform3fv(U.uWindowNormalEye, vec4.transformMat4([], [0, 0, 1, 0], V).slice(0, 3));
+         gl.uniform3fv(U.uVplAttenuation, WINDOW.attenuation);
+         gl.uniform1f(U.uWindowOn, windowOn);
+         gl.uniform1f(U.uEmissionStrength, WINDOW.emission);
+         gl.uniform2fv(U.uMoonPos, moon);
+         gl.uniform1f(U.uMoonAmount, moonAmount);
+
+         function drawLit(buffers, material, M) {
+            gl.uniformMatrix4fv(U.uModelMatrix, false, M);
+            mat4.multiply(MV, V, M);
+            mat4.invert(N, MV);
+            mat4.transpose(N, N);
+            gl.uniformMatrix4fv(U.uNormalMatrix, false, N);
+            setMaterial(material);
+            drawObject(buffers, litProgram);
+         }
+
+         for (let obj of objects) drawLit(obj.buffers, obj.material, obj.model(simTime));
+
+         // The light's visible marker: a small sphere that only emits (not lit by anything)
+         gl.uniform1i(U.uShowNormals, 0);
+         if (orbOn) drawLit(orbBuffers, MATERIALS.orb, placed(lightWorld));
+
+         // Optional: show each VPL as a small dot in its current colour (scaled so the brightest
+         // channel is 1), to see where the window's light is sampled from
+         if (showVpls) {
+            vpls.forEach((p, i) => {
+               let c = vplColour.slice(3 * i, 3 * i + 3);
+               let m = Math.max(c[0], c[1], c[2], 1e-6);
+               let M = placed(p.world);
+               mat4.scale(M, M, [0.6, 0.6, 0.6]);
+               drawLit(orbBuffers, { ka: 0, kd: 0, ks: [0, 0, 0], shininess: 1,
+                                     emission: [c[0] / m, c[1] / m, c[2] / m] }, M);
+            });
+         }
+
+         // Glow sprite: additive blending, depth-tested (objects in front hide it) but not depth-writing
+         gl.useProgram(glowProgram);
+         gl.uniformMatrix4fv(G.uProjectionMatrix, false, P);
+         gl.uniform3fv(G.uCentreEye, lightEye.slice(0, 3));
+         gl.uniform1f(G.uSize, 0.6);
+         gl.uniform3fv(G.uColour, [1.0, 0.75, 0.45]);
+         gl.bindBuffer(gl.ARRAY_BUFFER, glowBuffer);
+         gl.vertexAttribPointer(aCorner, 2, gl.FLOAT, false, 0, 0);
+         gl.enableVertexAttribArray(aCorner);
+         gl.enable(gl.BLEND);
+         gl.blendFunc(gl.ONE, gl.ONE);
+         gl.depthMask(false);
+         if (orbOn) gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+         gl.depthMask(true);
+         gl.disable(gl.BLEND);
+         gl.disableVertexAttribArray(aCorner);
+
+         requestAnimationFrame(render);
+      }
+      updateStatus();
+      requestAnimationFrame(render);
+   </script>
+</body>
+</html>

@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Part 1: Emerald</title>
+<!--
+  CS4102 Practical 2, Part 1 (basic tasks): "The Emerald"
+
+  The first exhibit of an after-hours museum gallery: a brilliant-cut emerald spinning on the spot.
+
+  Where each requirement is met:
+    * Model defined by vertices, indices, normals and vertex colours ... emerald()            (geometry script)
+      33 flat faces: 1 table, 16 crown, 8 girdle, 8 pavilion; not a cube/cylinder/sphere/cone
+    * One texture applied to the object ................................ makeEmeraldTexture() + texcoords in addFace()
+    * Ambient shading (constant illumination for all points) ........... fragment shader: I = k_a * L_a
+    * Simple animation: rotation about the gem's centre ................ modelMatrix() + render()
+    * One camera, trimetric parallel projection ........................ mat4.lookAt + mat4.ortho (camera set-up)
+    * Object scaled down to fit the clipping volume .................... SCALE in modelMatrix()
+
+  Controls: Space pauses the spin, N shows the normals, A shows the world axes, + / - change the ambient level.
+
+  Code sources:
+    * External code: the mulberry32 seeded random-number generator. Algorithm by Tommy Ettinger, public
+      domain (https://gist.github.com/tommyettinger/46a874533244883189143505d203312c); this JavaScript
+      version is from bryc's public-domain collection (https://github.com/bryc/code/blob/master/jshash/PRNGs.md).
+    * Dependency: glMatrix 2.8.1, loaded from cdnjs.
+    * glInit, createProgram, initObject and drawObject are adapted from the module's example code.
+      Changes: shader error checks, texture taken from a canvas instead of an image file,
+      attributes skipped when the compiler removes them, draw mode parameter.
+    * Everything else (geometry, procedural texture, shaders, camera) is my own code.
+-->
+<style>
+   :root {
+      --wall: #0b0c0f;
+      --spot: rgba(255, 240, 214, 0.11);
+   }
+   * { box-sizing: border-box; }
+   html, body { margin: 0; min-height: 100%; }
+   body {
+      background: var(--wall);
+      color: #ddd;
+      font-family: Arial, Helvetica, sans-serif;
+   }
+   .gallery {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 32px;
+      padding: 32px 16px;
+      flex-wrap: wrap;
+   }
+   /* A soft "spotlight on a dark wall" behind the transparent WebGL canvas */
+   .stage {
+      position: relative;
+      width: min(600px, 92vw, 86vh);
+      aspect-ratio: 1 / 1;
+      background: radial-gradient(closest-side at 50% 46%, var(--spot), transparent 72%);
+   }
+   canvas { width: 100%; height: 100%; display: block; }
+   /* Information panel */
+   .placard {
+      width: min(300px, 92vw);
+      background: #f2f2f2;
+      color: #222;
+      border: 1px solid #999;
+      padding: 10px 14px;
+      font-size: 14px;
+      line-height: 1.4;
+   }
+   .placard h1 { margin: 0 0 6px; font-size: 18px; }
+   .placard p { margin: 0 0 8px; }
+   ul.keys { margin: 0; padding-left: 18px; }
+   kbd { font-family: monospace; font-size: 12px; padding: 0 3px; border: 1px solid #999; border-radius: 2px; background: #fff; }
+   #status { margin: 8px 0 0; color: #555; min-height: 1em; }
+   .error { color: #ffb4a8; max-width: 640px; }
+</style>
+</head>
+<body>
+   <main class="gallery">
+      <div class="stage">
+         <canvas width="720" height="720" id="gl-canvas">
+            Sorry; your web browser does not support HTML5's canvas element.
+         </canvas>
+      </div>
+
+      <aside class="placard">
+         <h1>Part 1: Emerald</h1>
+         <p>A brilliant-cut emerald with 33 facets, spinning in a trimetric parallel projection and lit by
+            ambient light only.</p>
+         <ul class="keys">
+            <li><kbd>Space</kbd> pause the spin</li>
+            <li><kbd>A</kbd> show the world axes</li>
+            <li><kbd>N</kbd> show the facet normals</li>
+            <li><kbd>+</kbd> / <kbd>−</kbd> brighter / dimmer ambient light</li>
+         </ul>
+         <p id="status"></p>
+      </aside>
+   </main>
+
+   <script src="https://cdnjs.cloudflare.com/ajax/libs/gl-matrix/2.8.1/gl-matrix-min.js" type="text/javascript"></script>
+
+   <!-- ===================================================================================== -->
+   <!--  WebGL helpers (adapted from module example code, see credits above)                  -->
+   <!-- ===================================================================================== -->
+   <script>
+      /**
+       * Clears the colour and depth buffers and sets the viewport.
+       * The clear colour is fully transparent so the CSS "spotlight" behind the canvas shows through.
+       */
+      function glInit() {
+         // Match the drawing buffer to the canvas's on-screen size (times the display's pixel ratio)
+         // so the image stays sharp. The canvas is square, matching the square orthographic volume.
+         let size = Math.round(Math.min(canvas.clientWidth * (window.devicePixelRatio || 1), 1600));
+         if (size > 0 && canvas.width !== size) canvas.width = canvas.height = size;
+
+         gl.clearColor(0.0, 0.0, 0.0, 0.0);
+         gl.clearDepth(1.0);
+         gl.viewport(0.0, 0.0, canvas.width, canvas.height);
+         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+         gl.enable(gl.DEPTH_TEST);
+      }
+
+      /**
+       * Compiles one shader and throws a readable error if the GLSL does not compile.
+       */
+      function compileShader(type, code) {
+         let shader = gl.createShader(type);
+         gl.shaderSource(shader, code);
+         gl.compileShader(shader);
+         if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            throw new Error("Shader compile error: " + gl.getShaderInfoLog(shader));
+         }
+         return shader;
+      }
+
+      /**
+       * Compiles the supplied vertex and fragment shaders and links them into a program.
+       */
+      function createProgram(vertCode, fragCode) {
+         let shaderprogram = gl.createProgram();
+         gl.attachShader(shaderprogram, compileShader(gl.VERTEX_SHADER, vertCode));
+         gl.attachShader(shaderprogram, compileShader(gl.FRAGMENT_SHADER, fragCode));
+         gl.linkProgram(shaderprogram);
+         if (!gl.getProgramParameter(shaderprogram, gl.LINK_STATUS)) {
+            throw new Error("Program link error: " + gl.getProgramInfoLog(shaderprogram));
+         }
+         gl.useProgram(shaderprogram);
+         return shaderprogram;
+      }
+
+      /**
+       * Uploads an image-like source (here: a canvas we drew the texture on) into a WebGL texture.
+       * The texture is 512x512, a power of two, so WebGL 1 lets us build mipmaps and use REPEAT wrapping.
+       */
+      function createTexture(source) {
+         let texture = gl.createTexture();
+         gl.bindTexture(gl.TEXTURE_2D, texture);
+         // Images are stored top row first; flip so (0,0) is the bottom-left, as texture coordinates expect
+         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+         gl.generateMipmap(gl.TEXTURE_2D);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+         return texture;
+      }
+
+      /**
+       * A 1x1 white texture, used for things that should show their plain vertex colour (the axes).
+       */
+      function createWhiteTexture() {
+         let texture = gl.createTexture();
+         gl.bindTexture(gl.TEXTURE_2D, texture);
+         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+                       new Uint8Array([255, 255, 255, 255]));
+         return texture;
+      }
+
+      /**
+       * Uploads all arrays of an object to the GPU and records the buffer references,
+       * so drawObject can bind them again every frame.
+       *
+       * @param object   {vertices, colors, normals, texcoords, indices} as arrays of small arrays
+       * @param texture  the WebGL texture to draw this object with
+       */
+      function initObject(object, texture) {
+         // The geometry is built as 2D arrays for readability; WebGL wants flat typed arrays
+         let vertices  = object.vertices.flat();
+         let colors    = object.colors.flat();
+         let normals   = object.normals.flat();
+         let texcoords = object.texcoords.flat();
+         let indices   = object.indices.flat();
+
+         function makeBuffer(target, data) {
+            let buffer = gl.createBuffer();
+            gl.bindBuffer(target, buffer);
+            gl.bufferData(target, data, gl.STATIC_DRAW);
+            return buffer;
+         }
+
+         return {
+            vertex_buffer: makeBuffer(gl.ARRAY_BUFFER, new Float32Array(vertices)),
+            color_buffer:  makeBuffer(gl.ARRAY_BUFFER, new Float32Array(colors)),
+            normal_buffer: makeBuffer(gl.ARRAY_BUFFER, new Float32Array(normals)),
+            tex_buffer:    makeBuffer(gl.ARRAY_BUFFER, new Float32Array(texcoords)),
+            index_buffer:  makeBuffer(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices)),
+            numIndices:    indices.length,
+            texture:       texture
+         };
+      }
+
+      /**
+       * Binds one vertex attribute. If the GLSL compiler removed the attribute because the shader
+       * never reads it, getAttribLocation returns -1 and we skip it instead of raising a GL error.
+       */
+      function bindAttribute(shaderprogram, name, buffer, size) {
+         let location = gl.getAttribLocation(shaderprogram, name);
+         if (location === -1) return;
+         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+         gl.vertexAttribPointer(location, size, gl.FLOAT, false, 0, 0);
+         gl.enableVertexAttribArray(location);
+      }
+
+      /**
+       * Draws an object returned by initObject with the given shader program.
+       *
+       * @param mode  gl.TRIANGLES (default) or gl.LINES
+       */
+      function drawObject(bufferObject, shaderprogram, mode) {
+         gl.useProgram(shaderprogram);
+         bindAttribute(shaderprogram, "aPosition", bufferObject.vertex_buffer, 4);
+         bindAttribute(shaderprogram, "aColor",    bufferObject.color_buffer,  4);
+         bindAttribute(shaderprogram, "aNormal",   bufferObject.normal_buffer, 4);
+         bindAttribute(shaderprogram, "aTexCoord", bufferObject.tex_buffer,    2);
+
+         // Texture unit 0 holds this object's texture; the sampler uniform reads from unit 0
+         gl.activeTexture(gl.TEXTURE0);
+         gl.bindTexture(gl.TEXTURE_2D, bufferObject.texture);
+         gl.uniform1i(gl.getUniformLocation(shaderprogram, "uTexture"), 0);
+
+         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufferObject.index_buffer);
+         gl.drawElements(mode === undefined ? gl.TRIANGLES : mode,
+                         bufferObject.numIndices, gl.UNSIGNED_SHORT, 0);
+      }
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Procedural texture: the emerald's inclusions ("jardin"), drawn on a canvas          -->
+   <!-- ===================================================================================== -->
+   <script>
+      /**
+       * mulberry32: a small seeded pseudo-random generator (Tommy Ettinger, public domain).
+       * Seeding it means the texture and the facet colours are identical on every page load.
+       */
+      function mulberry32(seed) {
+         return function() {
+            seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+            let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) / 4294967296;
+         };
+      }
+
+      /**
+       * Periodic value noise. A period x period grid of random values is interpolated smoothly.
+       * Grid indices wrap around (modulo period), so the noise tiles seamlessly. That matters
+       * because the texture uses REPEAT wrapping and would otherwise show seams.
+       *
+       * @returns  function(u, v) with u, v in [0, 1), giving a value in [0, 1]
+       */
+      function makePeriodicNoise(period, rand) {
+         let grid = new Float32Array(period * period);
+         for (let i = 0; i < grid.length; i++) grid[i] = rand();
+
+         return function(u, v) {
+            let x = u * period, y = v * period;
+            let x0 = Math.floor(x), y0 = Math.floor(y);
+            let fx = x - x0, fy = y - y0;
+            // smoothstep weights avoid visible grid lines (continuous first derivative)
+            let sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+            let xa = ((x0 % period) + period) % period, xb = (xa + 1) % period;
+            let ya = ((y0 % period) + period) % period, yb = (ya + 1) % period;
+            let top    = grid[ya * period + xa] + (grid[ya * period + xb] - grid[ya * period + xa]) * sx;
+            let bottom = grid[yb * period + xa] + (grid[yb * period + xb] - grid[yb * period + xa]) * sx;
+            return top + (bottom - top) * sy;
+         };
+      }
+
+      
+      /**
+      * Creates the emerald's inclusion texture. The near-white texture
+      * is multiplied by the green vertex colours. It contains:
+      *   1. Five octaves of tileable noise for the cloudy base
+      *   2. Thin needle-like streaks
+      *   3. Soft curved wisps
+      *   4. Dark specks and bright glints
+      *
+      * Shapes crossing the edges are repeated so the texture tiles.
+      */
+      function makeEmeraldTexture(size) {
+         let cnv = document.createElement("canvas");
+         cnv.width = cnv.height = size;
+         let ctx = cnv.getContext("2d");
+         let rand = mulberry32(20261114);
+
+         // 1. Cloudy base from fractal (multi-octave) noise
+         let octaves = [4, 8, 16, 32, 64].map(p => makePeriodicNoise(p, rand));
+         let img = ctx.createImageData(size, size);
+         for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+               let u = x / size, v = y / size;
+               let n = 0, amp = 0.5, total = 0;
+               for (let o = 0; o < octaves.length; o++) {
+                  n += amp * octaves[o](u, v);
+                  total += amp;
+                  amp *= 0.5;
+               }
+               n /= total;                                           // back to [0, 1]
+               n = Math.min(1, Math.max(0, (n - 0.5) * 1.7 + 0.5));  // stretch the contrast
+               // Base stays below white so the brighter silk and glints drawn on top can stand out
+               let lum = 0.58 + 0.32 * n;
+               let i = 4 * (y * size + x);
+               img.data[i]     = 255 * lum * 0.93;   // very slight green cast
+               img.data[i + 1] = 255 * lum;
+               img.data[i + 2] = 255 * lum * 0.95;
+               img.data[i + 3] = 255;
+            }
+         }
+         ctx.putImageData(img, 0, 0);
+
+         function tiled(draw) {
+            for (let dx = -size; dx <= size; dx += size) {
+               for (let dy = -size; dy <= size; dy += size) {
+                  ctx.save();
+                  ctx.translate(dx, dy);
+                  draw();
+                  ctx.restore();
+               }
+            }
+         }
+
+         // 2. Silk: two families of needles at roughly 30 and 100 degrees
+         ctx.lineCap = "round";
+         let needles = [];
+         for (let i = 0; i < 95; i++) {
+            let family = i < 70 ? 30 : 100;
+            let a = (family + (rand() - 0.5) * 24) * Math.PI / 180;
+            let len = 20 + rand() * 90;
+            let x = rand() * size, y = rand() * size;
+            needles.push({ x, y, dx: Math.cos(a) * len, dy: Math.sin(a) * len,
+                           w: 0.6 + rand() * 0.9, alpha: 0.16 + rand() * 0.26 });
+         }
+         tiled(() => {
+            for (let s of needles) {
+               ctx.strokeStyle = `rgba(255,255,255,${s.alpha})`;
+               ctx.lineWidth = s.w;
+               ctx.beginPath();
+               ctx.moveTo(s.x, s.y);
+               ctx.lineTo(s.x + s.dx, s.y + s.dy);
+               ctx.stroke();
+            }
+         });
+
+         // 3. Feathers: soft curved wisps
+         let wisps = [];
+         for (let i = 0; i < 12; i++) {
+            let x = rand() * size, y = rand() * size;
+            wisps.push({ x, y,
+                         cx: x + (rand() - 0.5) * 160, cy: y + (rand() - 0.5) * 160,
+                         ex: x + (rand() - 0.5) * 220, ey: y + (rand() - 0.5) * 220,
+                         w: 3 + rand() * 5 });
+         }
+         tiled(() => {
+            for (let f of wisps) {
+               ctx.strokeStyle = "rgba(240,255,246,0.11)";
+               ctx.lineWidth = f.w;
+               ctx.beginPath();
+               ctx.moveTo(f.x, f.y);
+               ctx.quadraticCurveTo(f.cx, f.cy, f.ex, f.ey);
+               ctx.stroke();
+            }
+         });
+
+         // 4a. Dark mineral specks
+         let specks = [];
+         for (let i = 0; i < 90; i++) {
+            specks.push({ x: rand() * size, y: rand() * size, r: 0.6 + rand() * 1.4,
+                          alpha: 0.25 + rand() * 0.3 });
+         }
+         tiled(() => {
+            for (let s of specks) {
+               ctx.fillStyle = `rgba(10,40,25,${s.alpha})`;
+               ctx.beginPath();
+               ctx.arc(s.x, s.y, s.r, 0, 2 * Math.PI);
+               ctx.fill();
+            }
+         });
+
+         // 4b. A few bright glints
+         let glints = [];
+         for (let i = 0; i < 14; i++) {
+            glints.push({ x: rand() * size, y: rand() * size, r: 5 + rand() * 9 });
+         }
+         tiled(() => {
+            for (let g of glints) {
+               let grad = ctx.createRadialGradient(g.x, g.y, 0, g.x, g.y, g.r);
+               grad.addColorStop(0, "rgba(255,255,255,0.75)");
+               grad.addColorStop(1, "rgba(255,255,255,0)");
+               ctx.fillStyle = grad;
+               ctx.fillRect(g.x - g.r, g.y - g.r, 2 * g.r, 2 * g.r);
+            }
+         });
+
+         return cnv;
+      }
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Geometry: the brilliant-cut emerald                                                  -->
+   <!-- ===================================================================================== -->
+   <script>
+      /**
+      * Builds a brilliant-cut gem with 33 faces:
+      * 1 table, 16 crown, 8 girdle and 8 pavilion.
+      *
+      * Each face has separate vertices and normals
+      * to preserve the sharp edges between facets.
+      */
+      function emerald() {
+         let vertices = [], colors = [], normals = [], texcoords = [], indices = [];
+         let faceCount = 0;
+         let rand = mulberry32(7);
+
+         const R  = 1.0;    // girdle radius
+         const g  = 0.03;   // half the girdle height
+         const hc = 0.32;   // crown height (girdle to table)
+         const rt = 0.57;   // table radius
+         const hp = 0.86;   // pavilion depth (girdle to culet)
+         const tableY = g + hc;
+         const culetY = -g - hp;
+
+         // A point inside the gem. Every face normal must point away from it (convex shape).
+         const INSIDE = [0, -0.27, 0];
+         // How many texture repeats per unit of length on a face
+         const TEX_SCALE = 0.45;
+
+         // Emerald palette (before the texture multiplies in)
+         const PAL = {
+            tableCentre: [0.78, 1.00, 0.86],
+            tableRim:    [0.50, 1.00, 0.70],
+            crownHigh:   [0.42, 0.98, 0.64],
+            crownLow:    [0.17, 0.72, 0.44],
+            girdle:      [0.10, 0.46, 0.28],
+            pavHigh:     [0.14, 0.66, 0.40],
+            culet:       [0.03, 0.24, 0.13]
+         };
+
+         // Slightly vary each facet's brightness and colour.
+         function facetTint() {
+            let f = 0.86 + 0.24 * rand();
+            let h = (rand() - 0.5) * 0.08;
+            let clamp = x => Math.min(1, Math.max(0, x));
+            return c => [clamp(c[0] * f + h), clamp(c[1] * f), clamp(c[2] * f - h), 1];
+         }
+
+         /**
+          * Adds one flat convex face.
+          * @param points   the face's corners in order around the polygon, as [x,y,z]
+          * @param cols     one RGBA colour per corner
+          * @param centre   optional extra centre vertex: the face is then a fan of triangles around it
+          */
+         function addFace(points, cols, centre, centreCol) {
+            // Normal from the cross product of two edges: n = (p1 - p0) x (p2 - p0)
+            let e1 = vec3.subtract([], points[1], points[0]);
+            let e2 = vec3.subtract([], points[2], points[0]);
+            let n  = vec3.normalize([], vec3.cross([], e1, e2));
+
+            // The order of vertices matters: anticlockwise seen from outside gives an outward normal.
+            // If the normal points towards the inside of the gem, the corners were clockwise,
+            // so we reverse them (this also flips the triangles' winding for back-face culling).
+            let centroid = [0, 0, 0];
+            for (let p of points) vec3.add(centroid, centroid, p);
+            vec3.scale(centroid, centroid, 1 / points.length);
+            if (vec3.dot(n, vec3.subtract([], centroid, INSIDE)) < 0) {
+               points = points.slice().reverse();
+               cols = cols.slice().reverse();
+               vec3.negate(n, n);
+            }
+
+            // Texture coordinates: project each corner onto two perpendicular axes lying in the
+            // face's own plane (t along the first edge, b = n x t). The texture therefore lands on
+            // every facet undistorted and at the same scale, whatever the facet's orientation.
+            let t = vec3.normalize([], vec3.subtract([], points[1], points[0]));
+            let b = vec3.cross([], n, t);   // already unit length: n and t are unit and perpendicular
+
+            let base = vertices.length;
+            function pushVertex(p, col) {
+               vertices.push([p[0], p[1], p[2], 1]);   // point: w = 1
+               normals.push([n[0], n[1], n[2], 0]);    // direction: w = 0, so translations ignore it
+               colors.push(col);
+               texcoords.push([vec3.dot(p, t) * TEX_SCALE + 0.5, vec3.dot(p, b) * TEX_SCALE + 0.5]);
+            }
+            points.forEach((p, i) => pushVertex(p, cols[i]));
+
+            if (centre) {
+               // Fan around a centre vertex, so the colour can fade from the centre to the rim
+               pushVertex(centre, centreCol);
+               let c = base + points.length;
+               for (let i = 0; i < points.length; i++) {
+                  indices.push([c, base + i, base + (i + 1) % points.length]);
+               }
+            } else {
+               // Fan from the first corner (fine for convex polygons)
+               for (let i = 1; i < points.length - 1; i++) {
+                  indices.push([base, base + i, base + i + 1]);
+               }
+            }
+            faceCount++;
+         }
+
+         // Corner generators. Girdle corners sit at k * 45 deg; table corners halfway between.
+         const ang = k => k * Math.PI / 4;
+         const girdleTop = k => [R * Math.cos(ang(k)), g, R * Math.sin(ang(k))];
+         const girdleBot = k => [R * Math.cos(ang(k)), -g, R * Math.sin(ang(k))];
+         const table = k => [rt * Math.cos(ang(k) + Math.PI / 8), tableY, rt * Math.sin(ang(k) + Math.PI / 8)];
+         const culet = [0, culetY, 0];
+         const rgba = c => [c[0], c[1], c[2], 1];
+
+         // Table: one octagonal face, drawn as 8 triangles around its centre
+         let tableRing = [0, 1, 2, 3, 4, 5, 6, 7].map(table);
+         addFace(tableRing, tableRing.map(() => rgba(PAL.tableRim)), [0, tableY, 0], rgba(PAL.tableCentre));
+
+         for (let k = 0; k < 8; k++) {
+            // Crown, upward triangle: two girdle corners and the table corner between them
+            let tint = facetTint();
+            addFace([girdleTop(k), girdleTop(k + 1), table(k)],
+                    [tint(PAL.crownLow), tint(PAL.crownLow), tint(PAL.crownHigh)]);
+
+            // Crown, downward triangle: two table corners and the girdle corner between them
+            tint = facetTint();
+            addFace([table(k), girdleTop(k + 1), table(k + 1)],
+                    [tint(PAL.crownHigh), tint(PAL.crownLow), tint(PAL.crownHigh)]);
+
+            // Girdle: a thin vertical quad
+            tint = facetTint();
+            addFace([girdleBot(k), girdleBot(k + 1), girdleTop(k + 1), girdleTop(k)],
+                    [tint(PAL.girdle), tint(PAL.girdle), tint(PAL.girdle), tint(PAL.girdle)]);
+
+            // Pavilion: triangle from the girdle down to the culet, darkening towards the tip
+            tint = facetTint();
+            addFace([girdleBot(k + 1), girdleBot(k), culet],
+                    [tint(PAL.pavHigh), tint(PAL.pavHigh), tint(PAL.culet)]);
+         }
+
+         return { vertices, colors, normals, texcoords, indices, faceCount,
+                  centreY: (tableY + culetY) / 2 };
+      }
+
+      /**
+       * World axes (x red, y green, z blue) drawn as lines, to show the trimetric foreshortening.
+       */
+      function worldAxes(len) {
+         return {
+            vertices:  [[0,0,0,1], [len,0,0,1], [0,0,0,1], [0,len,0,1], [0,0,0,1], [0,0,len,1]],
+            colors:    [[1,.3,.3,1], [1,.3,.3,1], [.4,1,.4,1], [.4,1,.4,1], [.4,.6,1,1], [.4,.6,1,1]],
+            normals:   [[0,1,0,0], [0,1,0,0], [0,1,0,0], [0,1,0,0], [0,1,0,0], [0,1,0,0]],
+            texcoords: [[0,0], [0,0], [0,0], [0,0], [0,0], [0,0]],
+            indices:   [[0,1], [2,3], [4,5]]
+         };
+      }
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Shaders                                                                              -->
+   <!-- ===================================================================================== -->
+   <script>
+      // Vertex shader: transforms each vertex from object coordinates to clip coordinates with
+      // projection * view * model, and passes colour, texture coordinate and normal on to the
+      // rasteriser, which interpolates them across each triangle.
+      const vertCode = `
+         attribute vec4 aPosition;
+         attribute vec4 aColor;
+         attribute vec4 aNormal;
+         attribute vec2 aTexCoord;
+
+         uniform mat4 uModelMatrix;
+         uniform mat4 uViewMatrix;
+         uniform mat4 uProjectionMatrix;
+         uniform mat4 uNormalMatrix;
+
+         varying vec4 vColor;
+         varying vec2 vTexCoord;
+         varying vec3 vNormal;
+
+         void main() {
+            gl_Position = uProjectionMatrix * uViewMatrix * uModelMatrix * aPosition;
+            vColor = aColor;
+            vTexCoord = aTexCoord;
+            // Normals are transformed by the normal matrix (inverse transpose of model-view).
+            // Ambient light does not use them; they are only shown in the "N" debug view here
+            // and are needed for diffuse and specular light from Part 2 onwards.
+            vNormal = (uNormalMatrix * aNormal).xyz;
+         }
+      `;
+
+      // Fragment shader: ambient reflection only. Each RGB channel is I_a = k_a * L_a, where
+      //   k_a = the surface's ambient reflectivity = vertex colour * texture colour at this fragment
+      //   L_a = the ambient light, the same for every point in the scene
+      // There is no dependence on position, normal, light direction or viewer: constant illumination.
+      const fragCode = `
+         precision mediump float;
+
+         varying vec4 vColor;
+         varying vec2 vTexCoord;
+         varying vec3 vNormal;
+
+         uniform sampler2D uTexture;
+         uniform vec3 uAmbientLight;
+         uniform bool uShowNormals;
+
+         void main() {
+            vec3 texel = texture2D(uTexture, vTexCoord).rgb;
+            vec3 ka = vColor.rgb * texel;
+            vec3 colour = ka * uAmbientLight;
+
+            if (uShowNormals) {
+               // Debug view: map each normal component from [-1, 1] to a colour in [0, 1]
+               colour = normalize(vNormal) * 0.5 + 0.5;
+            }
+            gl_FragColor = vec4(colour, 1.0);
+         }
+      `;
+   </script>
+
+   <!-- ===================================================================================== -->
+   <!--  Scene set-up, camera and animation                                                   -->
+   <!-- ===================================================================================== -->
+   <script>
+      var canvas = document.getElementById("gl-canvas");
+      var gl = canvas.getContext("webgl");
+
+      function fail(message) {
+         document.querySelector(".stage").innerHTML = `<p class="error">${message}</p>`;
+         throw new Error(message);
+      }
+      if (!gl) fail("WebGL is not available in this browser.");
+      if (typeof mat4 === "undefined") fail("glMatrix did not load (the page needs internet access for the CDN).");
+
+      let shaderprogram;
+      try {
+         shaderprogram = createProgram(vertCode, fragCode);
+      } catch (e) {
+         fail(e.message);
+      }
+
+      // Back-face culling: triangles are wound anticlockwise seen from outside (see addFace),
+      // so triangles facing away from the camera can be skipped.
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+
+      // ---------- The object and its texture ----------
+      let textureCanvas = makeEmeraldTexture(512);
+
+      let gem = emerald();
+      let gemBuffers  = initObject(gem, createTexture(textureCanvas));
+      let axesBuffers = initObject(worldAxes(0.95), createWhiteTexture());
+
+      // ---------- Camera: trimetric parallel projection ----------
+      // All axonometric views use the same orthographic projection; what makes one isometric,
+      // dimetric or trimetric is only the camera's orientation relative to the world axes.
+      // We place the camera with lookAt at 35 deg azimuth and 25 deg elevation, a direction that
+      // is not symmetric with respect to any pair of axes, so each axis is foreshortened differently.
+      const AZIMUTH   = 35 * Math.PI / 180;
+      const ELEVATION = 25 * Math.PI / 180;
+      const DISTANCE  = 4;
+      let eye = [DISTANCE * Math.cos(ELEVATION) * Math.sin(AZIMUTH),
+                 DISTANCE * Math.sin(ELEVATION),
+                 DISTANCE * Math.cos(ELEVATION) * Math.cos(AZIMUTH)];
+
+      let M_view = mat4.create();
+      mat4.lookAt(M_view, eye, [0, 0, 0], [0, 1, 0]);
+
+      // Orthographic projection: projectors are parallel. The x and y range [-1, 1] keeps the
+      // canonical clip volume, so the object itself has to be scaled down to fit (SCALE below).
+      // near/far bracket the gem, which sits DISTANCE = 4 units in front of the camera.
+      let P = mat4.create();
+      mat4.ortho(P, -1, 1, -1, 1, 1, 7);
+
+      /**
+       * Foreshortening of each world axis: the on-screen length of a world unit vector.
+       * View * e_i is column i of the view matrix (glMatrix stores matrices column by column);
+       * the orthographic projection then keeps its x and y. Equivalently f_i = sqrt(1 - w_i^2),
+       * where w is the unit vector from the target towards the camera. For this camera
+       * f = (0.854, 0.906, 0.670): all three differ, so the view is trimetric (checked in tests.html).
+       */
+      function foreshortening(V) {
+         return [0, 1, 2].map(i => Math.hypot(V[4 * i], V[4 * i + 1]));
+      }
+
+      // ---------- Model matrix: rotation about the gem's centre ----------
+      // The gem spans roughly 1.25 units top to bottom and 2 across. Scaled by 0.62, its furthest
+      // point from the centre is about 0.65 units, so it stays inside [-1, 1] at every angle.
+      const SCALE = 0.62;
+      const SPIN_SPEED = 0.6;   // radians per second
+
+      function modelMatrix(angle) {
+         let M = mat4.create();
+         // glMatrix multiplies on the right, so these read bottom-up when applied to a vertex:
+         mat4.fromScaling(M, [SCALE, SCALE, SCALE]);    // 3. scale down to fit the clip volume
+         mat4.rotateY(M, M, angle);                     // 2. spin about the vertical axis
+         mat4.translate(M, M, [0, -gem.centreY, 0]);    // 1. move the gem's centre to the origin
+         return M;
+      }
+
+      // ---------- Uniforms ----------
+      let loc = {
+         model:      gl.getUniformLocation(shaderprogram, "uModelMatrix"),
+         view:       gl.getUniformLocation(shaderprogram, "uViewMatrix"),
+         projection: gl.getUniformLocation(shaderprogram, "uProjectionMatrix"),
+         normal:     gl.getUniformLocation(shaderprogram, "uNormalMatrix"),
+         ambient:    gl.getUniformLocation(shaderprogram, "uAmbientLight"),
+         showNormals:gl.getUniformLocation(shaderprogram, "uShowNormals")
+      };
+      gl.uniformMatrix4fv(loc.view, false, M_view);
+      gl.uniformMatrix4fv(loc.projection, false, P);
+
+      // ---------- Interaction ----------
+      let ambientLevel = 1.0;
+      let paused = false, showNormals = false, showAxes = false;
+      let statusEl = document.getElementById("status");
+      function updateReadout() {
+         let flags = [];
+         if (Math.abs(ambientLevel - 1) > 1e-6) flags.push(`ambient light ${ambientLevel.toFixed(1)}`);
+         if (paused) flags.push("paused");
+         if (showNormals) flags.push("normals view");
+         if (showAxes) flags.push("axes shown");
+         statusEl.textContent = flags.join(" · ");
+      }
+      updateReadout();
+
+      window.addEventListener("keydown", e => {
+         let k = e.key.toLowerCase();
+         if (k === " ") { paused = !paused; e.preventDefault(); }
+         else if (k === "n") showNormals = !showNormals;
+         else if (k === "a") showAxes = !showAxes;
+         else if (k === "+" || k === "=") ambientLevel = Math.min(1.5, ambientLevel + 0.1);
+         else if (k === "-" || k === "_") ambientLevel = Math.max(0.1, ambientLevel - 0.1);
+         else return;
+         updateReadout();
+      });
+
+      // ---------- Render loop ----------
+      let angle = 0, last = null;
+      let MV = mat4.create(), N = mat4.create();
+
+      function render(now) {
+         // Frame-rate independent animation: advance the angle by speed * elapsed seconds
+         let dt = last === null ? 0 : (now - last) / 1000;
+         last = now;
+         if (!paused) angle += SPIN_SPEED * dt;
+
+         glInit();
+         gl.useProgram(shaderprogram);
+         gl.uniform3fv(loc.ambient, [ambientLevel, ambientLevel, ambientLevel]);
+         gl.uniform1i(loc.showNormals, showNormals ? 1 : 0);
+
+         // The gem
+         let M = modelMatrix(angle);
+         gl.uniformMatrix4fv(loc.model, false, M);
+         mat4.multiply(MV, M_view, M);   // normal matrix = (V M)^-1 transposed
+         mat4.invert(N, MV);
+         mat4.transpose(N, N);
+         gl.uniformMatrix4fv(loc.normal, false, N);
+         drawObject(gemBuffers, shaderprogram, gl.TRIANGLES);
+
+         // Optional world axes, drawn on top so they stay visible through the gem
+         if (showAxes) {
+            let I = mat4.create();
+            gl.uniformMatrix4fv(loc.model, false, I);
+            gl.uniformMatrix4fv(loc.normal, false, I);
+            gl.uniform1i(loc.showNormals, 0);
+            gl.uniform3fv(loc.ambient, [1, 1, 1]);
+            gl.disable(gl.DEPTH_TEST);
+            drawObject(axesBuffers, shaderprogram, gl.LINES);
+            gl.enable(gl.DEPTH_TEST);
+         }
+
+         requestAnimationFrame(render);
+      }
+      requestAnimationFrame(render);
+   </script>
+</body>
+</html>
