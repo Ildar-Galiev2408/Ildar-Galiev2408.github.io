@@ -1,0 +1,609 @@
+/*
+Code sample 2 of 2: Weapon systems (Rocket Salvo, floor-following Rocket and
+swept projectile collision)
+Language: C# (Unity 6)
+Project:  final-year project (CS4098), a procedurally generated
+          side-scrolling shoot 'em up
+
+What the code does
+Rocket Salvo is a weapon that charges a stockpile of missiles while equipped
+and fires them all in one volley. Charging has diminishing returns, so
+hoarding pays off less and less. Each missile flies its own curved path.
+The Rocket is a separate upgrade that drops to the generated floor and
+follows it. All projectiles use swept collision, so fast shots cannot pass
+through thin walls or enemies between frames.
+
+What to look for
+- Maths: the stockpile follows ds/dt = r / (1 + s/K). With u = 1 + s/K, each
+  frame applies the exact solution u_new = sqrt(u^2 + 2*r*dt/K), so the result
+  does not depend on the frame rate (SalvoMath.Stockpile.Advance). Missile
+  paths are a damped oscillation whose position is the closed-form integral
+  of its slope (SalvoMath.Curve).
+- Error-bounded simulation: a missile's path is split into straight steps
+  short enough that the true curve never strays more than a set tolerance
+  from them (SalvoMissile.Step), and the collision circle is widened by that
+  tolerance.
+- Data structures: an object pool with a stack of spare missiles and O(1)
+  removal from the active list by swapping with the last element
+  (SalvoMissilePool.Release).
+- Collision handling: continuous (swept) collision, deterministic tie-breaks
+  (terrain wins), at most one hit per projectile, and moving terrain handled
+  by sweeping in the terrain's frame of reference (SalvoMissile.Sweep).
+- Deterministic randomness: each missile's curve comes from a hash of the
+  volley seed and the missile's index, not from a shared random generator.
+
+Files (in reading order)
+  1. SalvoMath.cs              pure maths: stockpile, volley timing, curves,
+                               seeding
+  2. RocketSalvoController.cs  charging, firing a volley, cooldown
+  3. SalvoMissilePool.cs       pooled missiles, one physics update for all
+  4. SalvoMissile.cs           one missile: curved path, error bound, sweeps
+  5. RocketProjectile.cs       floor-following rocket using terrain queries
+  6. ProjectileCollision.cs    shared swept collision for bullets and rockets
+
+RocketProjectile uses the terrain classes from Code Sample 1
+(TerrainCorridor.SafeInterval). Other referenced classes (GameManager,
+EnemyScoreTracker, Miniboss, LavaMouth, PlayerHealth and others) are ordinary
+game code and are not included. Comments marked "// [Sample note]" were added
+for this submission; everything else is taken from the project.
+*/
+
+// ---- File 1/6: Assets/Scripts/SalvoMath.cs ----
+// [Sample note] Pure maths with no Unity state. Stockpile stores the charge as one number: the
+// whole part is the missiles ready to fire, the rest is progress towards the next
+// one. Curve is a missile path, and Seeded builds one from a hash so each missile's
+// path is reproducible.
+
+using System;
+using UnityEngine;
+
+public static class SalvoMath
+{
+    // Grows by ds/dt = rate / (1 + s/scale): fast at first, slower the more is stored.
+    public sealed class Stockpile
+    {
+        private double amount;
+        public int Count => (int)Math.Floor(amount);
+        public double Fraction => amount - Count;
+        public void Clear() { amount = 0; }
+
+        // Exact solution over one frame, so charging does not depend on frame rate.
+        // With u = 1 + s/scale, the equation gives u_new = sqrt(u^2 + 2*rate*dt/scale).
+        public void Advance(double dt, double rate, double scale)
+        {
+            if (dt <= 0 || rate <= 0 || scale <= 0) return;
+            double u = 1 + amount / scale;
+            amount = scale * (Math.Sqrt(u * u + 2 * rate * dt / scale) - 1);
+        }
+
+        // Fires every whole missile and keeps progress towards the next one.
+        public int Commit() { int n = Count; amount -= n; return n; }
+    }
+
+    // A volley of n missiles lasts a + b*sqrt(n) seconds, so large volleys stay short.
+    public static double Duration(int n, double a, double b) => n <= 1 ? 0 : a + b * Math.Sqrt(n);
+
+    // [Sample note] Slope(t) = Slope + Strength*e^(-t/Tau)*cos(Frequency*t + Phase). Offset is its
+    // exact integral, and AccelerationBound bounds the curvature, which SalvoMissile
+    // uses to choose its step size.
+    public struct Curve
+    {
+        public double Speed, Slope, Strength, Tau, Frequency, Phase;
+        public UnityEngine.Vector2 Offset(double age)
+        {
+            double alpha = 1 / Tau;
+            double phase = Frequency * age + Phase;
+            double f = Math.Exp(-alpha * age) * (-alpha * Math.Cos(phase) + Frequency * Math.Sin(phase));
+            double f0 = -alpha * Math.Cos(Phase) + Frequency * Math.Sin(Phase);
+            return new UnityEngine.Vector2((float)(Speed * age),
+                (float)(Speed * (Slope * age + Strength * (f - f0) / (alpha * alpha + Frequency * Frequency))));
+        }
+        public double SlopeAt(double age) => Slope + Strength * Math.Exp(-age / Tau) * Math.Cos(Frequency * age + Phase);
+        public double AccelerationBound => Speed * Math.Abs(Strength) * Math.Sqrt(1 / (Tau * Tau) + Frequency * Frequency);
+    }
+    static uint Next(ref uint state)
+    {
+        state += 0x9e3779b9u;
+        uint z = state; z = (z ^ (z >> 16)) * 0x85ebca6bu; z = (z ^ (z >> 13)) * 0xc2b2ae35u; return z ^ (z >> 16);
+    }
+    static double Unit(ref uint state) => Next(ref state) / 4294967296.0;
+    public static Curve Seeded(uint seed, float speed, float settledDegrees, float headingDegrees,
+        Vector2 damping, Vector2 frequency, float strength)
+    {
+        double slope = Math.Tan((Unit(ref seed) * 2 - 1) * settledDegrees * Math.PI / 180);
+        double bound = Math.Max(0, Math.Tan(headingDegrees * Math.PI / 180) - Math.Abs(slope));
+        return new Curve
+        {
+            Speed = speed,
+            Slope = slope,
+            Strength = (Unit(ref seed) < .5 ? -1 : 1) * bound * (.55 + .45 * Unit(ref seed)) * strength,
+            Tau = damping.x + (damping.y - damping.x) * Unit(ref seed),
+            Frequency = frequency.x + (frequency.y - frequency.x) * Unit(ref seed),
+            Phase = Unit(ref seed) * Math.PI * 2
+        };
+    }
+    public static uint MissileSeed(uint volley, int index)
+    {
+        uint state = volley ^ (uint)index;
+        return Next(ref state);
+    }
+}
+
+
+// ---- File 2/6: Assets/Scripts/RocketSalvoController.cs ----
+// [Sample note] The weapon on the player ship. While equipped it charges the stockpile. Pressing
+// fire commits the whole stockpile as one volley, launched over SalvoMath.Duration
+// seconds with a per-frame launch limit, followed by a short cooldown.
+
+using System;
+using UnityEngine;
+
+// Lives on the player ship, so the stockpile is lost on death. Missiles already in flight belong to the pool.
+public sealed class RocketSalvoController : MonoBehaviour
+{
+    [SerializeField, Min(.01f)] private float initialRate = 8f;
+    [SerializeField, Min(.01f)] private float stockpileScale = 32f;
+    [SerializeField, Min(0)] private float volleyBaseSeconds = .15f;
+    [SerializeField, Min(.001f)] private float volleySqrtSeconds = .12f;
+    [SerializeField, Range(1, 8)] private int maxLaunchesPerFrame = 8;
+    [SerializeField, Min(0f)] private float postVolleyCooldown = .50f;
+    private double activeTime, nextActivationTime;
+    private int clockFrame = -1;
+    private readonly SalvoMath.Stockpile stock = new SalvoMath.Stockpile();
+    private int committed, launched;
+    private double elapsed, duration;
+    private uint volleySeed;
+    private int budgetFrame = -1, frameLaunches;
+    private Transform launchPoint;
+    private bool wasEquipped;
+    public int Available => stock.Count;
+    public double Fraction => stock.Fraction;
+    public bool VolleyActive => launched < committed;
+    public int Pending => committed - launched;
+    public int LaunchesThisFrame => budgetFrame == Time.frameCount ? frameLaunches : 0;
+
+    private void AdvanceClock()
+    {
+        if (clockFrame == Time.frameCount) return;
+        clockFrame = Time.frameCount;
+        activeTime += Time.deltaTime;
+    }
+
+    private void Update()
+    {
+        var gm = GameManager.Instance;
+        bool equipped = gm != null && gm.Primary == PrimaryWeapon.Salvo;
+        if (!equipped) { if (wasEquipped) Clear(); wasEquipped = false; return; }
+        wasEquipped = true;
+        if (!gm.HasLivingPlayer || GameManager.SimulationBlocked) return;
+        AdvanceClock();
+        stock.Advance(Time.deltaTime, initialRate, stockpileScale);
+        if (!VolleyActive) return;
+        elapsed += Time.deltaTime;
+        LaunchDue();
+    }
+    public bool Activate(Transform origin)
+    {
+        var gm = GameManager.Instance;
+        if (gm == null || gm.Primary != PrimaryWeapon.Salvo || !gm.HasLivingPlayer ||
+            GameManager.PlayerInputBlocked || VolleyActive || stock.Count == 0) return false;
+        AdvanceClock();
+        if (activeTime < nextActivationTime) return false;
+        // The pool is prewarmed, so the first missile can normally launch straight away.
+        launchPoint = origin; committed = stock.Commit(); launched = 0;
+        elapsed = 0; duration = SalvoMath.Duration(committed, volleyBaseSeconds, volleySqrtSeconds);
+        volleySeed = unchecked((uint)Guid.NewGuid().GetHashCode());
+        LaunchDue();
+        return true;
+    }
+    // [Sample note] Missile k of n is due at duration * k/(n-1); launches are spread across frames
+    // with a per-frame budget.
+    private void LaunchDue()
+    {
+        if (budgetFrame != Time.frameCount) { budgetFrame = Time.frameCount; frameLaunches = 0; }
+        var pool = GameManager.Instance.GetComponent<SalvoMissilePool>();
+        while (VolleyActive && frameLaunches < maxLaunchesPerFrame)
+        {
+            double due = committed == 1 ? 0 : duration * launched / (committed - 1.0);
+            if (elapsed + 1e-9 < due || launchPoint == null || !pool.TryLaunch(launchPoint.position, SalvoMath.MissileSeed(volleySeed, launched), volleySeed)) break;
+            launched++; frameLaunches++;
+            // The cooldown starts once the last missile of the volley has launched.
+            if (!VolleyActive) nextActivationTime = activeTime + postVolleyCooldown;
+        }
+    }
+    public void Clear()
+    {
+        stock.Clear(); committed = launched = 0; elapsed = duration = 0; launchPoint = null;
+        nextActivationTime = 0;
+    }
+}
+
+
+// ---- File 3/6: Assets/Scripts/SalvoMissilePool.cs ----
+// [Sample note] Missiles are reused instead of being created and destroyed. The pool runs one
+// FixedUpdate that steps every active missile, rather than one update per missile.
+
+using System.Collections.Generic;
+using UnityEngine;
+
+[DefaultExecutionOrder(300)]
+public sealed class SalvoMissilePool : MonoBehaviour
+{
+    [SerializeField] private SalvoMissile prefab;
+    [SerializeField, Min(0)] private int prewarm = 32;
+    [SerializeField, Min(0)] private int retainedInactive = 256;
+    [SerializeField, Min(1)] private int maxActive = 512;
+    [SerializeField, Min(.01f)] private float horizontalSpeed = 12;
+    [SerializeField, Range(0, 12)] private float settledDegrees = 6;
+    [SerializeField, Range(1, 30)] private float maxHeadingDegrees = 12;
+    [SerializeField] private Vector2 dampingSeconds = new Vector2(.25f, .5f);
+    [SerializeField] private Vector2 frequencyRadians = new Vector2(5, 10);
+    [SerializeField, Range(0, 1)] private float curveStrength = 1;
+    [SerializeField, Min(.01f)] private float lifetime = 3;
+    [SerializeField, Min(.0001f)] private float collisionTolerance = .001f;
+    private readonly Stack<SalvoMissile> spare = new Stack<SalvoMissile>();
+    private readonly List<SalvoMissile> active = new List<SalvoMissile>();
+    private Camera worldCamera;
+    public int ActiveCount => active.Count;
+    public int CreatedCount { get; private set; }
+    public int TotalLaunched { get; private set; }
+    private void Awake()
+    {
+        worldCamera = Camera.main;
+        for (int i = 0; i < Mathf.Min(prewarm, retainedInactive); i++) spare.Push(Create());
+    }
+    private SalvoMissile Create()
+    {
+        var missile = Instantiate(prefab, transform); missile.gameObject.SetActive(false); CreatedCount++; return missile;
+    }
+    public bool TryLaunch(Vector3 origin, uint seed, uint volley = 0)
+    {
+        if (active.Count >= maxActive || GameManager.SimulationBlocked) return false;
+        var missile = spare.Count > 0 ? spare.Pop() : Create();
+        active.Add(missile); missile.PoolIndex = active.Count - 1;
+        missile.Launch(this, origin, SalvoMath.Seeded(seed, horizontalSpeed, Mathf.Min(settledDegrees, maxHeadingDegrees),
+            maxHeadingDegrees, dampingSeconds, frequencyRadians, curveStrength), lifetime, collisionTolerance, volley);
+        TotalLaunched++; return true;
+    }
+    // [Sample note] O(1) removal: move the last active missile into the freed slot and update its
+    // stored index.
+    public void Release(SalvoMissile missile)
+    {
+        int i = missile.PoolIndex;
+        if (i < 0 || i >= active.Count || active[i] != missile) return;
+        var last = active[active.Count - 1]; active[i] = last; last.PoolIndex = i; active.RemoveAt(active.Count - 1);
+        missile.PoolIndex = -1; missile.gameObject.SetActive(false);
+        if (spare.Count < retainedInactive) spare.Push(missile); else Destroy(missile.gameObject);
+    }
+    private void FixedUpdate()
+    {
+        if (GameManager.SimulationBlocked) return;
+        Physics2D.SyncTransforms();
+        var terrain = GameManager.Instance.Terrain;
+        float scroll = terrain != null && terrain.isActiveAndEnabled ? terrain.ScrollSpeed : 0;
+        for (int i = active.Count - 1; i >= 0; i--) active[i].Step(Time.fixedDeltaTime, scroll);
+    }
+    public bool Offscreen(Vector3 p, float radius)
+    {
+        if (worldCamera == null) return p.x > 12 + radius || Mathf.Abs(p.y) > 10 + radius;
+        var v = worldCamera.WorldToViewportPoint(p);
+        float margin = radius / (2 * worldCamera.orthographicSize);
+        return v.x > 1 + margin / worldCamera.aspect || v.y < -margin || v.y > 1 + margin;
+    }
+    private void OnValidate()
+    {
+        dampingSeconds.x = Mathf.Max(.01f, dampingSeconds.x); dampingSeconds.y = Mathf.Max(dampingSeconds.x, dampingSeconds.y);
+        frequencyRadians.x = Mathf.Max(0, frequencyRadians.x); frequencyRadians.y = Mathf.Max(frequencyRadians.x, frequencyRadians.y);
+        retainedInactive = Mathf.Max(0, retainedInactive); maxActive = Mathf.Max(1, maxActive);
+    }
+}
+
+
+// ---- File 4/6: Assets/Scripts/SalvoMissile.cs ----
+// [Sample note] One missile. Its position comes from the analytic curve, split into short straight
+// steps for collision.
+
+using System;
+using UnityEngine;
+
+public sealed class SalvoMissile : MonoBehaviour
+{
+    private SalvoMissilePool pool;
+    private ProjectileCollision resolution;
+    private CircleCollider2D body;
+    private SalvoMath.Curve curve;
+    private Vector3 origin;
+    private double age;
+    private float lifetime, tolerance, radius;
+    private ContactFilter2D filter;
+    private RaycastHit2D[] hits = new RaycastHit2D[16];
+    private Collider2D[] overlaps = new Collider2D[16];
+    public int PoolIndex { get; set; } = -1;
+    // Identifies the volley this missile belongs to, so bosses can cap the damage of one volley.
+    public uint Volley { get; private set; }
+    private void Awake()
+    {
+        body = GetComponent<CircleCollider2D>();
+        resolution = new ProjectileCollision(gameObject, true, () => pool.Release(this));
+        filter = new ContactFilter2D { useTriggers = true, useLayerMask = true, layerMask = Physics2D.GetLayerCollisionMask(gameObject.layer) };
+    }
+    public void Launch(SalvoMissilePool owner, Vector3 start, SalvoMath.Curve path, float seconds, float error, uint volley = 0)
+    {
+        pool = owner; origin = start; curve = path; age = 0; lifetime = seconds; tolerance = error; Volley = volley;
+        transform.position = start; resolution.Reset(); body.enabled = true;
+        radius = body.radius * Mathf.Max(Mathf.Abs(transform.lossyScale.x), Mathf.Abs(transform.lossyScale.y));
+        gameObject.SetActive(true);
+        // Check for anything already overlapping at the launch point before the first move.
+        Sweep(Vector2.zero, 0, 0);
+    }
+    // [Sample note] The gap between the curve and a straight step of length h is at most a*h^2/8,
+    // so steps of h = sqrt(8*tolerance/a) keep it within the tolerance.
+    public void Step(float dt, float terrainSpeed)
+    {
+        if (PoolIndex < 0 || resolution.Consumed) return;
+        double time = Math.Min(dt, lifetime - age);
+        double maxStep = Math.Min(.1 / curve.Speed, Math.Sqrt(8 * tolerance / Math.Max(1e-12, curve.AccelerationBound)));
+        int count = Math.Max(1, (int)Math.Ceiling(time / maxStep));
+        for (int i = 0; i < count; i++)
+        {
+            double nextAge = age + time / count;
+            Vector3 next = origin + (Vector3)curve.Offset(nextAge);
+            if (!Sweep(next - transform.position, terrainSpeed * (float)(i * time / count), terrainSpeed * (float)(time / count))) return;
+            age = nextAge;
+        }
+        if (age >= lifetime - 1e-7 || pool.Offscreen(transform.position, radius)) pool.Release(this);
+    }
+    private bool Relevant(Collider2D other, bool terrain)
+    {
+        if (other == null || other == body || !other.enabled || !other.gameObject.activeInHierarchy) return false;
+        if (terrain) return other.CompareTag("Terrain");
+        if (!other.CompareTag("Enemy")) return false;
+        var tracker = other.GetComponentInParent<EnemyScoreTracker>(); return tracker == null || !tracker.IsResolved;
+    }
+    private void Query(Vector2 start, Vector2 delta, bool terrain, ref Collider2D nearest, ref float fraction)
+    {
+        // Widen the circle by the tolerance so the straight step still covers the true curve.
+        float r = radius + tolerance;
+        int n;
+        while ((n = Physics2D.OverlapCircle(start, r, filter, overlaps)) == overlaps.Length) Array.Resize(ref overlaps, overlaps.Length * 2);
+        for (int i = 0; i < n; i++) if (Relevant(overlaps[i], terrain) && (fraction > 0 || terrain))
+            { nearest = overlaps[i]; fraction = 0; }
+        float length = delta.magnitude;
+        if (length <= 0) return;
+        while ((n = Physics2D.CircleCast(start, r, delta / length, filter, hits, length)) == hits.Length) Array.Resize(ref hits, hits.Length * 2);
+        for (int i = 0; i < n; i++)
+        {
+            float f = hits[i].distance / length;
+            if (Relevant(hits[i].collider, terrain) && (f < fraction - 1e-5f || (terrain && f <= fraction + 1e-5f)))
+            { nearest = hits[i].collider; fraction = f; }
+        }
+    }
+    // [Sample note] Enemies are swept in world space. The terrain scrolls during the step, so it is
+    // swept in its own frame of reference. The nearest hit wins.
+    private bool Sweep(Vector2 delta, float scrollBefore, float scrollDuring)
+    {
+        Vector2 p = transform.position; Collider2D nearest = null; float fraction = float.PositiveInfinity;
+        Query(p, delta, false, ref nearest, ref fraction);
+        // The terrain has not moved yet this step, so shift the query to where it is now.
+        Query(p + Vector2.right * scrollBefore, delta + Vector2.right * scrollDuring, true, ref nearest, ref fraction);
+        if (nearest != null)
+        {
+            transform.position += (Vector3)(delta * Mathf.Clamp01(fraction)); resolution.Contact(nearest); return false;
+        }
+        transform.position += (Vector3)delta; return true;
+    }
+    // Hits come only from these sweeps, never from Unity trigger callbacks, so the nearest hit always wins.
+}
+
+
+// ---- File 5/6: Assets/Scripts/RocketProjectile.cs ----
+// [Sample note] The Rocket drops towards the floor and then follows it. Each physics step is split
+// into small segments. For each one it asks the terrain for the safe height range
+// over the swept rocket, then moves up, across and down in that order, so it never
+// clips a ridge.
+
+using UnityEngine;
+
+// Runs after the terrain has queued its move for this physics step, and includes that scroll
+// in its checks so the rocket never clips a ridge.
+[DefaultExecutionOrder(300)]
+public sealed class RocketProjectile : MonoBehaviour
+{
+    [SerializeField] private float horizontalSpeed = 8f;
+    [SerializeField] private float descentSpeed = 6f;
+    [SerializeField] private float clearance = 0.15f;
+    [SerializeField] private float lifetime = 5f;
+    private TerrainCorridor terrain;
+    private TerrainCorridorProfile.Footprint footprint;
+    private ProjectileCollision collisionPath;
+    private float age;
+    private bool following, removed;
+    private Camera worldCamera;
+
+    private void Awake() { collisionPath = new ProjectileCollision(gameObject, true); }
+
+    public void Initialize(TerrainCorridor corridor)
+    {
+        terrain = corridor;
+        worldCamera = Camera.main;
+        footprint = TerrainCorridor.Measure(gameObject);
+        var interval = terrain.SafeInterval(transform.position.x, footprint, clearance);
+        if (!interval.Valid || transform.position.y < interval.Lower || transform.position.y > interval.Upper) Remove();
+    }
+
+    // [Sample note] Uses the terrain's SafeInterval (Code Sample 1) over the rocket's swept
+    // footprint for every segment.
+    private void FixedUpdate()
+    {
+        if (GameManager.SimulationBlocked || removed || terrain == null) return;
+        float dt = Time.fixedDeltaTime;
+        age += dt;
+        if (age >= lifetime || Offscreen()) { Remove(); return; }
+        float dx = horizontalSpeed * dt;
+        float scroll = terrain.ScrollSpeed * dt;
+        int steps = Mathf.Max(1, Mathf.CeilToInt((dx + scroll) / (terrain.Profile.Spacing * 0.5f)));
+        if (steps > 64) { Remove(); return; }
+        for (int i = 0; i < steps; i++)
+        {
+            Vector2 p = transform.position;
+            float stepX = dx / steps;
+            // The terrain's position only updates after this physics step, so every segment's
+            // check includes the whole upcoming scroll.
+            var sweep = footprint;
+            sweep.MaxX += stepX + scroll;
+            var slab = terrain.SafeInterval(p.x, sweep, clearance);
+            var current = terrain.SafeInterval(p.x, footprint, clearance);
+            if (!slab.Valid || !current.Valid || p.y < current.Lower - 0.001f || p.y > current.Upper + 0.001f)
+            { Remove(); return; }
+            float y = following ? slab.Lower : Mathf.Max(slab.Lower, p.y - descentSpeed * dt / steps);
+            if (y > slab.Upper || Mathf.Max(p.y, y) > current.Upper) { Remove(); return; }
+            // Move up first, then across, then down, so the move across never cuts through
+            // the floor or ceiling.
+            if (y > p.y && !Move(new Vector2(0f, y - p.y))) return;
+            if (Mathf.Max(p.y, y) > slab.Upper) { Remove(); return; }
+            if (!Move(new Vector2(stepX, 0f))) return;
+            if (y < p.y && !Move(new Vector2(0f, y - p.y))) return;
+            if (y <= slab.Lower + 0.0001f) following = true;
+        }
+    }
+
+    private bool Move(Vector2 displacement)
+    {
+        if (collisionPath.Move(displacement)) return true;
+        removed = true;
+        return false;
+    }
+
+    private void Remove()
+    {
+        removed = true;
+        GetComponent<Collider2D>().enabled = false;
+        Destroy(gameObject);
+    }
+    private bool Offscreen()
+    {
+        if (worldCamera == null) return transform.position.x > 12f || transform.position.x < -12f;
+        float depth = Mathf.Abs(worldCamera.transform.position.z - transform.position.z);
+        Vector3 left = worldCamera.ViewportToWorldPoint(new Vector3(0, 0, depth));
+        Vector3 right = worldCamera.ViewportToWorldPoint(new Vector3(1, 1, depth));
+        return transform.position.x + footprint.MinX > right.x || transform.position.x + footprint.MaxX < left.x ||
+            transform.position.y + footprint.MinY > right.y || transform.position.y + footprint.MaxY < left.y;
+    }
+    private void OnTriggerEnter2D(Collider2D other) { if (!removed) collisionPath.Contact(other); }
+    private void OnTriggerStay2D(Collider2D other) { if (!removed) collisionPath.Contact(other); }
+}
+
+
+// ---- File 6/6: Assets/Scripts/ProjectileCollision.cs ----
+// [Sample note] Shared by bullets and the Rocket. Before moving it checks for existing overlaps,
+// then casts the collider along the move and stops at the nearest relevant hit.
+
+using System;
+using UnityEngine;
+
+// Swept collision shared by bullets and rockets. Trigger callbacks go through Contact too, so a shot hits once.
+public sealed class ProjectileCollision
+{
+    private readonly GameObject projectile;
+    private readonly Collider2D body;
+    private readonly bool playerShot;
+    private readonly ContactFilter2D filter;
+    private RaycastHit2D[] hits = new RaycastHit2D[16];
+    private Collider2D[] overlaps = new Collider2D[16];
+    private readonly Action release;
+    public void Reset() { Consumed = false; }
+    public bool Consumed { get; private set; }
+    public ProjectileCollision(GameObject owner, bool isPlayerShot, Action onRelease = null)
+    {
+        projectile = owner; playerShot = isPlayerShot; release = onRelease;
+        body = owner.GetComponent<Collider2D>();
+        if (body == null) throw new InvalidOperationException("Projectile requires its existing Collider2D.");
+        filter = new ContactFilter2D
+        {
+            useTriggers = true,
+            useLayerMask = true,
+            layerMask = Physics2D.GetLayerCollisionMask(owner.layer)
+        };
+    }
+    private bool Relevant(Collider2D other)
+    {
+        if (other == null || other == body || !other.enabled || !other.gameObject.activeInHierarchy) return false;
+        if (other.CompareTag("Terrain")) return true;
+        if (playerShot)
+        {
+            if (!other.CompareTag("Enemy")) return false;
+            var tracker = other.GetComponentInParent<EnemyScoreTracker>();
+            return tracker == null || !tracker.IsResolved;
+        }
+        return other.CompareTag("Player") && other.GetComponentInParent<PlayerHealth>() != null;
+    }
+    // [Sample note] Continuous collision: cast the shape along the whole move. At equal distances,
+    // terrain wins.
+    public bool Move(Vector2 displacement)
+    {
+        if (GameManager.SimulationBlocked || Consumed) return false;
+        Physics2D.SyncTransforms();
+        int count;
+        while ((count = body.Overlap(filter, overlaps)) == overlaps.Length)
+            Array.Resize(ref overlaps, overlaps.Length * 2);
+        Collider2D touching = null;
+        for (int i = 0; i < count; i++)
+            if (Relevant(overlaps[i]) && (touching == null || overlaps[i].CompareTag("Terrain"))) touching = overlaps[i];
+        if (touching != null) { Contact(touching); return false; }
+        float distance = displacement.magnitude;
+        if (distance > 0)
+        {
+            while ((count = body.Cast(displacement / distance, filter, hits, distance)) == hits.Length)
+                Array.Resize(ref hits, hits.Length * 2);
+            Collider2D nearest = null; float nearestDistance = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+                if (Relevant(hits[i].collider) && (hits[i].distance < nearestDistance - 0.00001f ||
+                    (Mathf.Abs(hits[i].distance - nearestDistance) <= 0.00001f && hits[i].collider.CompareTag("Terrain"))))
+                { nearest = hits[i].collider; nearestDistance = hits[i].distance; }
+            if (nearest != null)
+            {
+                projectile.transform.position += (Vector3)(displacement / distance * Mathf.Max(0, nearestDistance - 0.001f));
+                Contact(nearest); return false;
+            }
+        }
+        projectile.transform.position += (Vector3)displacement;
+        return true;
+    }
+    // [Sample note] Consumed is set before any damage is applied, so one projectile can never hit
+    // twice.
+    public void Contact(Collider2D other)
+    {
+        if (GameManager.SimulationBlocked || Consumed || !Relevant(other)) return;
+        // Unity can report enemy and wall contacts in either order. If the shot is touching a wall
+        // right now, the wall wins.
+        if (!other.CompareTag("Terrain"))
+        {
+            Physics2D.SyncTransforms();
+            int count;
+            while ((count = body.Overlap(filter, overlaps)) == overlaps.Length)
+                Array.Resize(ref overlaps, overlaps.Length * 2);
+            for (int i = 0; i < count; i++)
+                if (overlaps[i] != null && overlaps[i].CompareTag("Terrain")) { other = overlaps[i]; break; }
+        }
+        Consumed = true; body.enabled = false;
+        if (!other.CompareTag("Terrain"))
+        {
+            if (playerShot)
+            {
+                var boss = other.GetComponentInParent<Miniboss>();
+                var mouth = boss == null ? other.GetComponentInParent<LavaMouth>() : null;
+                // Bosses apply the per-weapon damage table (bullet / Rocket / Salvo volley cap).
+                if (boss != null) boss.TakeProjectileHit(projectile);
+                else if (mouth != null) mouth.TakeDamage(projectile.GetComponent<RocketProjectile>() != null ? 5 : 1);
+                else
+                {
+                    var tracker = other.GetComponentInParent<EnemyScoreTracker>();
+                    if (tracker != null) { tracker.KilledByPlayerBullet(); UnityEngine.Object.Destroy(tracker.gameObject); }
+                    else UnityEngine.Object.Destroy(other.gameObject);
+                }
+            }
+            else other.GetComponentInParent<PlayerHealth>().TakeHit();
+        }
+        if (release != null) release(); else UnityEngine.Object.Destroy(projectile);
+    }
+}

@@ -1,0 +1,1055 @@
+/*
+Code sample 1 of 2: Procedural terrain with a guaranteed flyable path
+Language: C# (Unity 6)
+Project:  final-year project (CS4098), a procedurally generated
+          side-scrolling shoot 'em up
+
+What the code does
+The player flies right through an endless cave-like corridor. Its floor and
+ceiling are generated from a seed, 120 world units at a time. Every terrain
+feature (a ridge, a cluster of peaks or a terrace) is kept only if a
+reachability check proves the ship can still fly through at its slowest speed,
+so the random terrain can never trap the player. The same check is reused to
+place enemy formations and to choose safe respawn positions.
+
+What to look for
+- Algorithms: generate-and-test with repair (TerrainFeatureGenerator.TryAdd);
+  interval-based reachability over a swept hitbox
+  (TerrainReachabilityValidator: ValidateSamples, Backward, FormationRoute).
+- Deterministic randomness: a small xorshift generator seeded by hashing
+  (seed, block number, stream). Any block can be rebuilt on its own, in any
+  order, and the floor and ceiling never share random numbers.
+- Data structures: value-type structs (Sample, Footprint, Interval), a
+  dictionary cache of generated blocks that is trimmed as the level scrolls,
+  object pooling with a stack, and preallocated arrays reused for meshes.
+- Modularity and OO: the data model, generator and validator are plain C#
+  with no Unity types, so they can be tested outside the engine. Only
+  TerrainCorridor and TerrainCorridorChunk use Unity. An interface
+  (IHorizontalMover) lets the spawner read any enemy's speed without knowing
+  its class. Nested types, sealed and static classes, readonly state and
+  read-only properties.
+
+Files (in reading order)
+  1. TerrainCorridorProfile.cs        data model, settings checks, block cache,
+                                      safe-height queries
+  2. TerrainFeatureGenerator.cs       builds one 120-unit block from the seed
+  3. TerrainReachabilityValidator.cs  proves the player (or an enemy
+                                      formation) can get through
+  4. TerrainCorridorChunk.cs          turns samples into a mesh and colliders
+  5. TerrainCorridor.cs               Unity component that streams chunks as
+                                      the level scrolls
+  6. IHorizontalMover.cs              interface for enemy movement speeds
+  7. EnemySpawner.cs                  places enemy formations only where they
+                                      can follow the corridor
+
+Classes from the rest of the game that are referenced but not included here
+(GameManager, PlayerMovement, PlayerHealth, SeedPresets, TerrainAwareEnemy,
+EnemyScoreTracker, DeathExplosion, and the enemy classes Enemy, EnemySeeker and
+EnemyShooter that implement IHorizontalMover) are ordinary game code.
+Comments marked "// [Sample note]" were added for this submission; everything
+else is taken from the project.
+*/
+
+// ---- File 1/7: Assets/Scripts/TerrainCorridorProfile.cs ----
+// [Sample note] The terrain is stored as floor and ceiling heights every 0.25 units. This class
+// owns the settings (checked up front), a cache of generated 120-unit blocks (created
+// on first use, discarded once behind the camera) and the core query SafeInterval:
+// the range of heights an object of a given size can occupy at a given x.
+
+using System;
+using System.Collections.Generic;
+
+// Floor and ceiling heights are stored as samples; meshes, colliders and all safety checks read from them.
+public sealed class TerrainCorridorProfile
+{
+    [Serializable]
+    public sealed class Settings
+    {
+        public int seed = 12345;
+        public float vertexSpacing = 0.25f, visibleBottom = -5f, visibleTop = 5f;
+        public float baselineThickness = 0.25f, minimumGap = 4.5f, initialFlatLength = 28f;
+        public float sectionMin = 24f, sectionMax = 60f;
+        public float openWeight = 0.6f, mixedWeight = 0.3f, challengeWeight = 0.1f;
+        public float ridgeWeight = 0.4f, clusterWeight = 0.35f, terraceWeight = 0.25f;
+        public float separationMin = 4f, separationMax = 12f;
+        public float ridgeLengthMin = 6f, ridgeLengthMax = 18f;
+        public float clusterLengthMin = 5f, clusterLengthMax = 14f;
+        public float terraceLengthMin = 8f, terraceLengthMax = 22f;
+        public float heightMin = 0.8f, heightMax = 3.5f, largeHeightMax = 5f;
+        public float largeProbability = 0.08f, largeSeparation = 24f, recoveryLength = 6f;
+        public float maximumQuietLength = 30f;
+        public float routeSpeed = 2.5f, terrainSpeed = 3f, reactionTime = 0.5f;
+        public float routeClearance = 0.25f, timingGuard = 0.05f;
+        // Overwritten at start-up with the real player's hitbox (see TerrainCorridor.ConfigurePlayerCertificate).
+        public float playerMinX = -0.75f, playerMaxX = 0.75f, playerMinY = -0.375f, playerMaxY = 0.375f;
+        public Footprint PlayerFootprint => new Footprint(playerMinX, playerMaxX, playerMinY, playerMaxY);
+        internal Settings Snapshot() => (Settings)MemberwiseClone();
+        public void Validate()
+        {
+            foreach (var field in typeof(Settings).GetFields())
+                if (field.FieldType == typeof(float))
+                {
+                    float v = (float)field.GetValue(this);
+                    if (float.IsNaN(v) || float.IsInfinity(v)) throw new ArgumentException("Terrain settings must be finite.");
+                }
+            if (vertexSpacing <= 0 || Math.Abs(120 / vertexSpacing - Math.Round(120 / vertexSpacing)) > 0.0001 ||
+                visibleTop <= visibleBottom || baselineThickness <= 0 || minimumGap < 4.5f ||
+                visibleTop - visibleBottom - 2 * baselineThickness < minimumGap || initialFlatLength < 0 ||
+                sectionMin < 24 || sectionMax < sectionMin || sectionMax > 60 ||
+                openWeight < 0 || mixedWeight < 0 || challengeWeight < 0 || openWeight + mixedWeight + challengeWeight <= 0 ||
+                ridgeWeight < 0 || clusterWeight < 0 || terraceWeight < 0 || ridgeWeight + clusterWeight + terraceWeight <= 0 ||
+                separationMin < 0 || separationMax < separationMin || recoveryLength < 0 || recoveryLength > 12 ||
+                ridgeLengthMin < vertexSpacing * 4 || ridgeLengthMax < ridgeLengthMin || ridgeLengthMax > 22 ||
+                clusterLengthMin < vertexSpacing * 4 || clusterLengthMax < clusterLengthMin || clusterLengthMax > 22 ||
+                terraceLengthMin < vertexSpacing * 4 || terraceLengthMax < terraceLengthMin || terraceLengthMax > 22 ||
+                heightMin <= 0 || heightMax < heightMin || heightMax > 3.5f || largeHeightMax < heightMax ||
+                largeProbability < 0 || largeProbability > 1 || largeSeparation < 24 ||
+                maximumQuietLength < 24 || maximumQuietLength > 60 ||
+                routeSpeed <= 0 || terrainSpeed <= 0 || reactionTime < 0 || routeClearance < 0 || timingGuard < 0 ||
+                playerMinX > playerMaxX || playerMinY > playerMaxY)
+                throw new ArgumentException("Invalid feature dimensions, distributions or safety settings.");
+        }
+    }
+
+    public struct Sample
+    {
+        public float Floor, Ceiling;
+        public float Centre => (Floor + Ceiling) / 2f;
+        public float Width => Ceiling - Floor;
+        public Sample(float floor, float ceiling) { Floor = floor; Ceiling = ceiling; }
+    }
+    public struct Footprint
+    {
+        public float MinX, MaxX, MinY, MaxY;
+        public Footprint(float a, float b, float c, float d) { MinX = a; MaxX = b; MinY = c; MaxY = d; }
+    }
+    // [Sample note] An Interval is a range of allowed heights. Most of the terrain logic comes down
+    // to intersecting these ranges.
+    public struct Interval
+    {
+        public float Lower, Upper;
+        public bool Valid => Lower <= Upper;
+        public float Midpoint => (Lower + Upper) / 2f;
+        public Interval(float lower, float upper) { Lower = lower; Upper = upper; }
+        public float Clamp(float value) => Math.Max(Lower, Math.Min(Upper, value));
+        public static Interval Intersect(Interval a, Interval b) => new Interval(Math.Max(a.Lower, b.Lower), Math.Min(a.Upper, b.Upper));
+    }
+
+    private readonly Settings settings;
+    private readonly Dictionary<long, TerrainFeatureGenerator.Block> blocks = new Dictionary<long, TerrainFeatureGenerator.Block>();
+    private readonly List<long> discardKeys = new List<long>(8);
+    public float Spacing => settings.vertexSpacing;
+    public int RetainedSampleCount => blocks.Count * (BlockSegments + 1);
+    private int BlockSegments => (int)Math.Round(TerrainFeatureGenerator.BlockLength / Spacing);
+    public Settings Configuration => settings.Snapshot();
+    public TerrainCorridorProfile(Settings configuration) { configuration.Validate(); settings = configuration.Snapshot(); }
+    public TerrainFeatureGenerator.Block GetBlock(long id)
+    {
+        if (!blocks.TryGetValue(id, out var block)) { block = TerrainFeatureGenerator.Generate(settings, id); blocks.Add(id, block); }
+        return block;
+    }
+    // [Sample note] Random access: sample i belongs to block i / 480, which is generated on demand.
+    public Sample Get(long index)
+    {
+        if (index < 0) return new Sample(settings.visibleBottom + settings.baselineThickness, settings.visibleTop - settings.baselineThickness);
+        long id = index / BlockSegments;
+        return GetBlock(id).Samples[(int)(index % BlockSegments)];
+    }
+    public void DiscardBefore(long index)
+    {
+        long first = Math.Max(0, index / BlockSegments);
+        discardKeys.Clear();
+        foreach (long id in blocks.Keys) if (id < first) discardKeys.Add(id);
+        foreach (long id in discardKeys) blocks.Remove(id);
+    }
+    public Sample Evaluate(double x)
+    {
+        double coordinate = x / Spacing; long i = (long)Math.Floor(coordinate); float t = (float)(coordinate - i);
+        Sample a = Get(i), b = Get(i + 1);
+        return new Sample(a.Floor + (b.Floor - a.Floor) * t, a.Ceiling + (b.Ceiling - a.Ceiling) * t);
+    }
+    public float MinimumWidth(double left, double right)
+    {
+        float width = Math.Min(Evaluate(left).Width, Evaluate(right).Width);
+        for (long i = (long)Math.Ceiling(left / Spacing); i <= (long)Math.Floor(right / Spacing); i++) width = Math.Min(width, Get(i).Width);
+        return width;
+    }
+    // [Sample note] Highest floor and lowest ceiling under the object's whole width (both ends
+    // interpolated, every sample in between checked), shrunk by the object's size and
+    // a safety margin.
+    public Interval SafeInterval(double x, Footprint footprint, float margin)
+    {
+        double left = x + footprint.MinX, right = x + footprint.MaxX;
+        Sample a = Evaluate(left), b = Evaluate(right);
+        float floor = Math.Max(a.Floor, b.Floor), ceiling = Math.Min(a.Ceiling, b.Ceiling);
+        for (long i = (long)Math.Ceiling(left / Spacing); i <= (long)Math.Floor(right / Spacing); i++)
+        { var p = Get(i); floor = Math.Max(floor, p.Floor); ceiling = Math.Min(ceiling, p.Ceiling); }
+        return new Interval(floor + margin - footprint.MinY, ceiling - margin - footprint.MaxY);
+    }
+    public Interval ViablePlayerInterval(double x, Footprint footprint, float margin, float speed, float scrollSpeed, float reaction)
+    {
+        // Every block ends flat, so reaching the end of this block guarantees the ship can carry on into the next.
+        double end = (Math.Floor(Math.Max(0, x) / TerrainFeatureGenerator.BlockLength) + 1) * TerrainFeatureGenerator.BlockLength;
+        return TerrainReachabilityValidator.Backward(this, x, end, footprint, margin + settings.timingGuard, speed, scrollSpeed, reaction);
+    }
+    public static void SeparatePair(float desiredBottom, float desiredTop, Interval interval, float separation, out float bottom, out float top)
+    {
+        if (!interval.Valid || interval.Upper - interval.Lower < separation) throw new ArgumentException("Terrain interval cannot contain the ordered pair.");
+        bottom = interval.Clamp(desiredBottom); top = interval.Clamp(desiredTop);
+        if (top - bottom >= separation) return;
+        float midpoint = Math.Max(interval.Lower + separation / 2f, Math.Min(interval.Upper - separation / 2f, (bottom + top) / 2f));
+        bottom = midpoint - separation / 2f; top = midpoint + separation / 2f;
+    }
+}
+
+
+// ---- File 2/7: Assets/Scripts/TerrainFeatureGenerator.cs ----
+// [Sample note] Builds one 120-unit block: split it into 2-5 sections, give each a character (open,
+// mixed or challenge), then propose features for the floor and the ceiling. Every
+// block starts and ends flat, which is what lets any block be generated without its
+// neighbours.
+
+using System;
+using System.Collections.Generic;
+
+public static class TerrainFeatureGenerator
+{
+    // Terrain is generated in 120-unit blocks, separate from the 12-unit chunks that are drawn.
+    public const float BlockLength = 120f;
+    public enum Family { Ridge, Cluster, Terrace, Detail }
+    public sealed class Feature
+    {
+        public Family Type;
+        public bool Ceiling, Rounded;
+        public float Start, Length, Height;
+        public float[] X, Y;
+        public int Peaks;
+        public float At(float x)
+        {
+            float local = x - Start;
+            if (local <= 0 || local >= Length) return 0;
+            int i = 0; while (i + 1 < X.Length - 1 && X[i + 1] < local) i++;
+            float u = (local - X[i]) / (X[i + 1] - X[i]);
+            if (Rounded) u = u * u * (3 - 2 * u);
+            return Height * (Y[i] + (Y[i + 1] - Y[i]) * u);
+        }
+        public Feature Repair(int attempt, float spacing)
+        {
+            var f = (Feature)MemberwiseClone();
+            if (attempt == 1) f.Height *= 0.8f;
+            if (attempt == 2) { f.Height *= 0.65f; f.Start += spacing * 4; }
+            if (attempt == 3) { f.Height *= 0.5f; f.Start += spacing * 8; }
+            return f;
+        }
+    }
+    public sealed class Block
+    {
+        public TerrainCorridorProfile.Sample[] Samples;
+        public readonly List<Feature> Features = new List<Feature>(16);
+        public int Proposed, Repaired, Rejected, GapFailures, RouteFailures, DensityFailures;
+        public readonly int[] SectionCounts = new int[3];
+    }
+    // [Sample note] Three independent streams per block (plan, floor, ceiling), each seeded from a
+    // hash of the seed, the block number and a stream constant.
+    // Own random generator, so a seed gives the same terrain on any machine and at any frame rate.
+    private sealed class Rng
+    {
+        private uint state;
+        public Rng(int seed, long block, uint stream)
+        {
+            ulong b = (ulong)block;
+            state = Mix((uint)seed ^ Mix((uint)b) ^ Mix((uint)(b >> 32)) ^ stream);
+            if (state == 0) state = 0xA341316C;
+        }
+        private static uint Mix(uint x) { unchecked { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; return x ^ (x >> 16); } }
+        public double Unit() { unchecked { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state / 4294967296d; } }
+        public float Draw(float a, float b) => (float)(a + (b - a) * Unit());
+        public int Int(int a, int b) => a + (int)(Unit() * (b - a));
+    }
+    // [Sample note] 1) Split the block into sections and choose each section's character. 2)
+    // Propose features on each wall. 3) Fill any stretch longer than 30 units that
+    // has no feature.
+    public static Block Generate(TerrainCorridorProfile.Settings s, long id)
+    {
+        if (id < 0) throw new ArgumentException("Negative planning block.");
+        var block = new Block();
+        int count = (int)Math.Round(BlockLength / s.vertexSpacing) + 1;
+        block.Samples = Baseline(s, count);
+        var plan = new Rng(s.seed, id, 0x15151515);
+        var floor = new Rng(s.seed, id, 0x36363636);
+        var ceiling = new Rng(s.seed, id, 0x75757575);
+        float sectionStart = 0;
+        int minSections = (int)Math.Ceiling(BlockLength / s.sectionMax);
+        int maxSections = (int)Math.Floor(BlockLength / s.sectionMin);
+        if (minSections > maxSections) throw new ArgumentException("Section limits cannot partition a 120-unit planning block.");
+        int sections = plan.Int(minSections, maxSections + 1);
+        while (sections > 0)
+        {
+            float remaining = BlockLength - sectionStart;
+            float lower = Math.Max(s.sectionMin, remaining - (sections - 1) * s.sectionMax);
+            float upper = Math.Min(s.sectionMax, remaining - (sections - 1) * s.sectionMin);
+            float length = sections == 1 ? remaining : Snap(plan.Draw(lower, upper), s.vertexSpacing);
+            float roll = plan.Draw(0, s.openWeight + s.mixedWeight + s.challengeWeight);
+            int character = roll < s.openWeight ? 0 : roll < s.openWeight + s.mixedWeight ? 1 : 2;
+            block.SectionCounts[character]++;
+            float lo = Math.Max(sectionStart + 1, s.recoveryLength);
+            if (id == 0) lo = Math.Max(lo, s.initialFlatLength);
+            float hi = Math.Min(sectionStart + length - 1, BlockLength - s.recoveryLength);
+            ProposeBoundary(block, s, floor, false, character, lo, hi);
+            ProposeBoundary(block, s, ceiling, true, character, lo, hi);
+            sectionStart += length;
+            sections--;
+        }
+        // Stop the walls from staying empty for too long: fill long quiet gaps with a small ridge.
+        float quietStart = id == 0 ? Math.Max(s.initialFlatLength, s.recoveryLength) : s.recoveryLength;
+        var major = block.Features.FindAll(f => f.Type != Family.Detail);
+        major.Sort((a, b) => a.Start.CompareTo(b.Start));
+        major.Add(new Feature { Start = BlockLength - s.recoveryLength, Length = 0 });
+        foreach (var next in major)
+        {
+            while (next.Start - quietStart > s.maximumQuietLength)
+            {
+                bool top = plan.Unit() < 0.5;
+                var rng = top ? ceiling : floor;
+                float start = Snap(quietStart + rng.Draw(s.separationMin, s.separationMax), s.vertexSpacing);
+                var f = Build(s, rng, top, Family.Ridge, start, Math.Min(next.Start, start + 12), 0);
+                if (f == null) break;
+                f.Start = start; f.Height = Math.Min(f.Height, 2.5f);
+                TryAdd(block, s, f, start, next.Start);
+                quietStart = f.Start + f.Length;
+            }
+            quietStart = Math.Max(quietStart, next.Start + next.Length);
+        }
+        return block;
+    }
+    private static TerrainCorridorProfile.Sample[] Baseline(TerrainCorridorProfile.Settings s, int count)
+    {
+        var a = new TerrainCorridorProfile.Sample[count];
+        for (int i = 0; i < count; i++) a[i] = new TerrainCorridorProfile.Sample(s.visibleBottom + s.baselineThickness, s.visibleTop - s.baselineThickness);
+        return a;
+    }
+    private static float Snap(float v, float spacing) => (float)Math.Round(v / spacing) * spacing;
+    private static void ProposeBoundary(Block block, TerrainCorridorProfile.Settings s, Rng rng, bool top, int character, float lo, float hi)
+    {
+        if (hi - lo < 5) return;
+        // Even open sections get small surface details so the walls never look perfectly flat.
+        var detail = Build(s, rng, top, Family.Detail, lo, hi, character);
+        TryAdd(block, s, detail, lo, hi);
+        int attempts = character == 0 ? (rng.Unit() < 0.55 ? 1 : 0) : character == 1 ? 1 : 2;
+        float cursor = lo;
+        foreach (var f in block.Features) if (f.Ceiling == top && f.Type != Family.Detail) cursor = Math.Max(cursor, f.Start + f.Length + rng.Draw(s.separationMin, s.separationMax));
+        for (int i = 0; i < attempts && hi - cursor >= 5; i++)
+        {
+            float r = rng.Draw(0, s.ridgeWeight + s.clusterWeight + s.terraceWeight);
+            Family family = r < s.ridgeWeight ? Family.Ridge : r < s.ridgeWeight + s.clusterWeight ? Family.Cluster : Family.Terrace;
+            var feature = Build(s, rng, top, family, cursor, hi, character);
+            if (feature == null) break;
+            TryAdd(block, s, feature, cursor, hi);
+            cursor = feature.Start + feature.Length + rng.Draw(s.separationMin, s.separationMax);
+        }
+    }
+    // [Sample note] Random length, position, height (biased towards low values) and shape: one
+    // summit (ridge), several peaks (cluster) or flat steps (terrace).
+    private static Feature Build(TerrainCorridorProfile.Settings s, Rng rng, bool top, Family type, float lo, float hi, int character)
+    {
+        float min = type == Family.Ridge ? s.ridgeLengthMin : type == Family.Cluster ? s.clusterLengthMin : type == Family.Terrace ? s.terraceLengthMin : 4;
+        float max = type == Family.Ridge ? s.ridgeLengthMax : type == Family.Cluster ? s.clusterLengthMax : type == Family.Terrace ? s.terraceLengthMax : 10;
+        if (hi - lo < min) return null;
+        float length = Snap(rng.Draw(min, Math.Min(max, hi - lo)), s.vertexSpacing);
+        float start = Snap(rng.Draw(lo, hi - length), s.vertexSpacing);
+        float height = type == Family.Detail ? rng.Draw(0.12f, 0.24f) :
+            s.heightMin + (s.heightMax - s.heightMin) * (float)Math.Pow(rng.Unit(), 1.6);
+        if (type != Family.Detail && character != 0 && rng.Unit() < s.largeProbability) height = rng.Draw(3.5f, s.largeHeightMax);
+        var f = new Feature { Type = type, Ceiling = top, Start = start, Length = length, Height = height,
+            Rounded = (type == Family.Ridge || type == Family.Detail) && rng.Unit() < 0.45 };
+        var x = new List<float> { 0 }; var y = new List<float> { 0 };
+        if (type == Family.Ridge || type == Family.Detail)
+        {
+            float peak = rng.Draw(0.28f, 0.72f);
+            x.Add(peak * 0.45f); y.Add(rng.Draw(0.15f, 0.65f));
+            x.Add(peak); y.Add(1);
+            x.Add(peak + (1 - peak) * rng.Draw(0.4f, 0.7f)); y.Add(rng.Draw(0.1f, 0.7f));
+            f.Peaks = 1;
+        }
+        else if (type == Family.Cluster)
+        {
+            f.Peaks = rng.Int(2, 6);
+            for (int i = 0; i < f.Peaks; i++)
+            {
+                x.Add((i + rng.Draw(0.2f, 0.45f)) / f.Peaks); y.Add(i == 0 ? 1 : rng.Draw(0.45f, 1));
+                x.Add((i + rng.Draw(0.6f, 0.85f)) / f.Peaks); y.Add(rng.Draw(0.1f, 0.4f));
+            }
+        }
+        else
+        {
+            f.Peaks = rng.Int(2, 5);
+            for (int i = 0; i < f.Peaks; i++)
+            {
+                float level = i == 0 ? 1 : rng.Draw(0.4f, 0.95f);
+                x.Add((i + rng.Draw(0.12f, 0.28f)) / f.Peaks); y.Add(level);
+                x.Add((i + rng.Draw(0.65f, 0.82f)) / f.Peaks); y.Add(level * rng.Draw(0.92f, 1));
+            }
+        }
+        x.Add(1); y.Add(0);
+        // Snap the shape's points to the sample grid and drop duplicates.
+        var sx = new List<float>(); var sy = new List<float>();
+        for (int i = 0; i < x.Count; i++)
+        {
+            float point = Snap(x[i] * length, s.vertexSpacing);
+            if (sx.Count > 0 && point <= sx[sx.Count - 1]) continue;
+            sx.Add(point); sy.Add(y[i]);
+        }
+        sy[sy.Count - 1] = 0;
+        f.X = sx.ToArray(); f.Y = sy.ToArray(); return f;
+    }
+    // [Sample note] Generate-and-test with repair: try the feature, then lower and shifted
+    // versions, and keep the first that passes the density, minimum-gap and
+    // reachability checks. Failures are counted for testing.
+    private static void TryAdd(Block block, TerrainCorridorProfile.Settings s, Feature original, float lo, float hi)
+    {
+        if (original == null) return;
+        block.Proposed++;
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            var f = original.Repair(attempt, s.vertexSpacing);
+            if (f.Start < lo || f.Start + f.Length > hi + 0.001) continue;
+            bool density = false;
+            if (f.Height > 3.5f)
+            {
+                if (f.Start < s.largeSeparation / 2 || f.Start + f.Length > BlockLength - s.largeSeparation / 2) density = true;
+                foreach (var old in block.Features)
+                    if (old.Height > 3.5f && f.Start < old.Start + old.Length + s.largeSeparation && old.Start < f.Start + f.Length + s.largeSeparation) density = true;
+            }
+            // At most two features may overlap on the same wall at any point (details included).
+            for (float x = f.Start; x <= f.Start + f.Length; x += s.vertexSpacing)
+            {
+                int overlap = 1;
+                foreach (var old in block.Features) if (old.Ceiling == f.Ceiling && x > old.Start && x < old.Start + old.Length) overlap++;
+                if (overlap > 2) { density = true; break; }
+            }
+            if (density) { block.DensityFailures++; continue; }
+            var trial = (TerrainCorridorProfile.Sample[])block.Samples.Clone();
+            bool gap = true;
+            for (int i = 0; i < trial.Length; i++)
+            {
+                float h = f.At(i * s.vertexSpacing);
+                if (f.Ceiling) trial[i].Ceiling = Math.Min(trial[i].Ceiling, s.visibleTop - s.baselineThickness - h);
+                else trial[i].Floor = Math.Max(trial[i].Floor, s.visibleBottom + s.baselineThickness + h);
+                if (trial[i].Width < s.minimumGap - 0.00001f) gap = false;
+            }
+            if (!gap) { block.GapFailures++; continue; }
+            if (!TerrainReachabilityValidator.ValidateSamples(trial, s)) { block.RouteFailures++; continue; }
+            block.Samples = trial;
+            block.Features.Add(f);
+            if (attempt > 0) block.Repaired++;
+            return;
+        }
+        block.Rejected++;
+    }
+}
+
+
+// ---- File 3/7: Assets/Scripts/TerrainReachabilityValidator.cs ----
+// [Sample note] The guarantee. Working left to right, it keeps the range of heights the ship could
+// be at. Each step it intersects that range with the safe heights for the ship's
+// hitbox swept over the step, then widens it by the furthest the ship can climb or
+// dive in that time. If the range ever becomes empty, the terrain is rejected. The
+// corridor has one opening at every x, so a single interval per step is enough.
+
+using System;
+
+// Checks the ship's whole swept hitbox over each step, not just the endpoints, so a thin
+// spike between samples can't be missed. Straight up/down movement can reach every height
+// kept; diagonals are never assumed faster.
+public static class TerrainReachabilityValidator
+{
+    // [Sample note] The same idea for a whole enemy formation moving as one. Used when spawning
+    // (EnemySpawner) and while steering formations (TerrainAwareEnemy).
+    public static TerrainCorridorProfile.Interval FormationRoute(TerrainCorridorProfile profile, double rootX,
+        float[] offsetX, float[] offsetY, TerrainCorridorProfile.Footprint[] bodies, float margin,
+        float relativeSpeed, float verticalSpeed, float duration)
+    {
+        if (offsetX.Length != bodies.Length || offsetY.Length != bodies.Length || duration < 0 || verticalSpeed <= 0)
+            throw new ArgumentException("Invalid formation route.");
+        // Quick check first: can the formation get through without changing height at all?
+        var constant = FormationSlab(profile, rootX, offsetX, offsetY, bodies, margin, relativeSpeed * duration);
+        if (constant.Valid || Math.Abs(relativeSpeed) < 1e-6f) return constant;
+        var viable = FormationSlab(profile, rootX + relativeSpeed * duration, offsetX, offsetY, bodies, margin, 0);
+        double right = duration;
+        double step = profile.Spacing / Math.Abs(relativeSpeed);
+        while (right > 1e-8)
+        {
+            double left = Math.Max(0, right - step);
+            var slab = FormationSlab(profile, rootX + relativeSpeed * left, offsetX, offsetY, bodies, margin, (float)((right - left) * relativeSpeed));
+            var exit = TerrainCorridorProfile.Interval.Intersect(viable, slab);
+            if (!exit.Valid) return exit;
+            float move = (float)((right - left) * verticalSpeed);
+            viable = TerrainCorridorProfile.Interval.Intersect(slab, new TerrainCorridorProfile.Interval(exit.Lower - move, exit.Upper + move));
+            right = left;
+        }
+        return viable;
+    }
+    private static TerrainCorridorProfile.Interval FormationSlab(TerrainCorridorProfile profile, double rootX,
+        float[] offsetX, float[] offsetY, TerrainCorridorProfile.Footprint[] bodies, float margin, float displacement)
+    {
+        var result = new TerrainCorridorProfile.Interval(float.NegativeInfinity, float.PositiveInfinity);
+        for (int i = 0; i < bodies.Length; i++)
+        {
+            var b = bodies[i]; b.MinX += Math.Min(0, displacement); b.MaxX += Math.Max(0, displacement);
+            var interval = profile.SafeInterval(rootX + offsetX[i], b, margin);
+            interval.Lower -= offsetY[i]; interval.Upper -= offsetY[i];
+            result = TerrainCorridorProfile.Interval.Intersect(result, interval);
+        }
+        return result;
+    }
+    // [Sample note] Backward version: which heights at this x still lead safely to the end of the
+    // block? Used to place the player after losing a life.
+    public static TerrainCorridorProfile.Interval Backward(TerrainCorridorProfile profile, double start, double end,
+        TerrainCorridorProfile.Footprint body, float margin, float verticalSpeed, float logicalSpeed, float reaction)
+    {
+        if (logicalSpeed <= 0 || verticalSpeed <= 0 || end < start) throw new ArgumentException("Invalid route horizon/speed.");
+        body.MaxX += logicalSpeed * reaction;
+        var viable = TerrainCorridorProfile.Interval.Intersect(profile.SafeInterval(end, body, margin), new TerrainCorridorProfile.Interval(0, 0));
+        double right = end;
+        while (right > start + 1e-8)
+        {
+            double left = Math.Max(start, right - profile.Spacing);
+            var swept = body; swept.MaxX += (float)(right - left);
+            var slab = profile.SafeInterval(left, swept, margin);
+            var exit = TerrainCorridorProfile.Interval.Intersect(viable, slab);
+            if (!exit.Valid) return exit;
+            float movement = (float)((right - left) / logicalSpeed * verticalSpeed);
+            viable = TerrainCorridorProfile.Interval.Intersect(slab, new TerrainCorridorProfile.Interval(exit.Lower - movement, exit.Upper + movement));
+            right = left;
+        }
+        return viable;
+    }
+
+    // [Sample note] Forward version, used while generating a block (called from
+    // TerrainFeatureGenerator.TryAdd).
+    public static bool ValidateSamples(TerrainCorridorProfile.Sample[] samples, TerrainCorridorProfile.Settings s)
+    {
+        // Outside the block the walls are treated as flat, matching the flat start and end of every block.
+        var body = s.PlayerFootprint;
+        body.MaxX += s.terrainSpeed * s.reactionTime;
+        float margin = s.routeClearance + s.timingGuard;
+        var reachable = TerrainCorridorProfile.Interval.Intersect(LocalInterval(samples, s, 0, body, margin), new TerrainCorridorProfile.Interval(0, 0));
+        float move = s.routeSpeed * s.vertexSpacing / s.terrainSpeed;
+        for (int i = 0; i < samples.Length - 1; i++)
+        {
+            var swept = body; swept.MaxX += s.vertexSpacing;
+            var slab = LocalInterval(samples, s, i, swept, margin);
+            var entry = TerrainCorridorProfile.Interval.Intersect(reachable, slab);
+            if (!entry.Valid) return false;
+            reachable = TerrainCorridorProfile.Interval.Intersect(slab, new TerrainCorridorProfile.Interval(entry.Lower - move, entry.Upper + move));
+        }
+        // The ship must be able to finish at the centre height, ready for the flat end of the block.
+        return reachable.Valid && reachable.Lower <= 0 && reachable.Upper >= 0;
+    }
+
+    private static TerrainCorridorProfile.Interval LocalInterval(TerrainCorridorProfile.Sample[] a, TerrainCorridorProfile.Settings s,
+        int index, TerrainCorridorProfile.Footprint body, float margin)
+    {
+        double left = index * (double)s.vertexSpacing + body.MinX, right = index * (double)s.vertexSpacing + body.MaxX;
+        var first = LocalAt(a, s, left); var last = LocalAt(a, s, right);
+        float floor = Math.Max(first.Floor, last.Floor), ceiling = Math.Min(first.Ceiling, last.Ceiling);
+        for (int j = Math.Max(0, (int)Math.Ceiling(left / s.vertexSpacing)); j <= Math.Min(a.Length - 1, (int)Math.Floor(right / s.vertexSpacing)); j++)
+        { floor = Math.Max(floor, a[j].Floor); ceiling = Math.Min(ceiling, a[j].Ceiling); }
+        return new TerrainCorridorProfile.Interval(floor + margin - body.MinY, ceiling - margin - body.MaxY);
+    }
+    private static TerrainCorridorProfile.Sample LocalAt(TerrainCorridorProfile.Sample[] a, TerrainCorridorProfile.Settings s, double x)
+    {
+        double q = x / s.vertexSpacing; int i = (int)Math.Floor(q);
+        if (i < 0 || i >= a.Length - 1) return new TerrainCorridorProfile.Sample(s.visibleBottom + s.baselineThickness, s.visibleTop - s.baselineThickness);
+        float t = (float)(q - i);
+        return new TerrainCorridorProfile.Sample(a[i].Floor + (a[i + 1].Floor - a[i].Floor) * t, a[i].Ceiling + (a[i + 1].Ceiling - a[i].Ceiling) * t);
+    }
+}
+
+
+// ---- File 4/7: Assets/Scripts/TerrainCorridorChunk.cs ----
+// [Sample note] Turns 12 units of samples into two meshes (floor and ceiling) and two polygon
+// colliders built from the same points, so what the player sees is exactly what they
+// collide with. Arrays are allocated once and reused whenever the chunk is recycled.
+
+using UnityEngine;
+
+public sealed class TerrainCorridorChunk : MonoBehaviour
+{
+    [SerializeField] private Rigidbody2D body;
+    [SerializeField] private MeshFilter floorMesh, ceilingMesh;
+    [SerializeField] private PolygonCollider2D floorCollider, ceilingCollider;
+    private Mesh floor, ceiling;
+    private Vector3[] floorVertices, ceilingVertices;
+    private Vector2[] floorPath, ceilingPath;
+    private int[] floorTriangles, ceilingTriangles;
+    [SerializeField] private Color surfaceColour = new Color32(0x50, 0x64, 0x6E, 255);
+    private Color[] colours;
+    private MaterialPropertyBlock surfaceTint;
+    public long Index { get; private set; }
+    public float PositionX => body.position.x;
+
+    public void Build(long index, int segments, TerrainCorridorProfile profile,
+        float bottom, float top, Material material)
+    {
+        if (material == null || !material.HasProperty("_White"))
+            throw new System.InvalidOperationException("Corridor material must support the Mesh2D _White tint property.");
+        Index = index;
+        floorCollider.enabled = ceilingCollider.enabled = false;
+        int count = segments + 1;
+        if (floor == null)
+        {
+            floor = new Mesh { name = "Corridor floor" };
+            ceiling = new Mesh { name = "Corridor ceiling" };
+            floor.MarkDynamic(); ceiling.MarkDynamic();
+            floorMesh.sharedMesh = floor; ceilingMesh.sharedMesh = ceiling;
+            floorMesh.GetComponent<MeshRenderer>().sharedMaterial = material;
+            ceilingMesh.GetComponent<MeshRenderer>().sharedMaterial = material;
+        }
+        ApplySurfaceColour();
+        if (floorVertices == null || floorVertices.Length != count * 2)
+        {
+            floorVertices = new Vector3[count * 2]; ceilingVertices = new Vector3[count * 2];
+            floorPath = new Vector2[count + 2]; ceilingPath = new Vector2[count + 2];
+            floorTriangles = new int[segments * 6]; ceilingTriangles = new int[segments * 6];
+            colours = new Color[count * 2];
+            for (int i = 0; i < colours.Length; i++) colours[i] = surfaceColour;
+            for (int i = 0; i < segments; i++)
+            {
+                int v = i * 2, t = i * 6;
+                ceilingTriangles[t] = v; ceilingTriangles[t + 1] = v + 1; ceilingTriangles[t + 2] = v + 2;
+                ceilingTriangles[t + 3] = v + 2; ceilingTriangles[t + 4] = v + 1; ceilingTriangles[t + 5] = v + 3;
+                // Floor extends downward, so reverse its winding to face the camera at negative Z.
+                floorTriangles[t] = v; floorTriangles[t + 1] = v + 2; floorTriangles[t + 2] = v + 1;
+                floorTriangles[t + 3] = v + 2; floorTriangles[t + 4] = v + 3; floorTriangles[t + 5] = v + 1;
+            }
+        }
+        for (int i = 0; i < count; i++)
+        {
+            TerrainCorridorProfile.Sample sample = profile.Get(index * segments + i);
+            float x = i * profile.Spacing;
+            floorVertices[i * 2] = new Vector3(x, sample.Floor, 0f);
+            floorVertices[i * 2 + 1] = new Vector3(x, bottom, 0f);
+            ceilingVertices[i * 2] = new Vector3(x, sample.Ceiling, 0f);
+            ceilingVertices[i * 2 + 1] = new Vector3(x, top, 0f);
+            floorPath[i] = new Vector2(x, sample.Floor);
+            ceilingPath[i] = new Vector2(x, sample.Ceiling);
+        }
+        float length = segments * profile.Spacing;
+        floorPath[count] = new Vector2(length, bottom); floorPath[count + 1] = new Vector2(0f, bottom);
+        ceilingPath[count] = new Vector2(length, top); ceilingPath[count + 1] = new Vector2(0f, top);
+        floor.Clear(); floor.vertices = floorVertices; floor.triangles = floorTriangles; floor.colors = colours; floor.RecalculateBounds();
+        ceiling.Clear(); ceiling.vertices = ceilingVertices; ceiling.triangles = ceilingTriangles; ceiling.colors = colours; ceiling.RecalculateBounds();
+        floorCollider.SetPath(0, floorPath); ceilingCollider.SetPath(0, ceilingPath);
+        floorCollider.enabled = ceilingCollider.enabled = true;
+    }
+
+    public void Place(float x) { body.position = new Vector2(x, 0f); }
+    public void ScrollTo(float x) { body.MovePosition(new Vector2(x, 0f)); }
+
+    private void ApplySurfaceColour()
+    {
+        // Mesh2D-Unlit ignores vertex colours. Only the rendered tint changes.
+        if (surfaceTint == null) surfaceTint = new MaterialPropertyBlock();
+        surfaceTint.SetColor("_White", surfaceColour);
+        floorMesh.GetComponent<MeshRenderer>().SetPropertyBlock(surfaceTint);
+        ceilingMesh.GetComponent<MeshRenderer>().SetPropertyBlock(surfaceTint);
+    }
+
+    private void OnValidate()
+    {
+        if (floor != null && ceiling != null) ApplySurfaceColour();
+    }
+
+    private void OnDestroy()
+    {
+        if (floor != null) Destroy(floor);
+        if (ceiling != null) Destroy(ceiling);
+    }
+}
+
+
+// ---- File 5/7: Assets/Scripts/TerrainCorridor.cs ----
+// [Sample note] The Unity component in the scene. At start-up it measures the real player ship to
+// get the hitbox and slowest speed for the guarantee. It then streams chunks: new
+// ones come from a pool ahead of the camera, old ones return to the pool behind it,
+// and generated blocks that have scrolled away are discarded.
+
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+public sealed class TerrainCorridor : MonoBehaviour
+{
+    [SerializeField] private Camera worldCamera;
+    [SerializeField] private TerrainCorridorChunk chunkPrefab;
+    [SerializeField] private Material terrainMaterial;
+    [SerializeField] private TerrainCorridorProfile.Settings generation = new TerrainCorridorProfile.Settings();
+    [SerializeField] private float scrollSpeed = 3f, chunkLength = 12f, generateAhead = 12f, cleanupBehind = 4f;
+    [SerializeField] private float playerClearance = 0.25f, enemyClearance = 0.15f, memberGap = 0.15f;
+    [SerializeField] private float collectibleClearance = 0.15f, outerMargin = 1f;
+    private const double OriginX = -24d;
+    private readonly List<TerrainCorridorChunk> active = new List<TerrainCorridorChunk>(8);
+    private readonly Stack<TerrainCorridorChunk> spare = new Stack<TerrainCorridorChunk>(8);
+    private TerrainCorridorProfile profile;
+    private double travelled;
+    private int segments;
+    public float PlayerClearance => playerClearance;
+    public float EnemyClearance => enemyClearance;
+    public float MemberGap => memberGap;
+    public float CollectibleClearance => collectibleClearance;
+    public int ActiveChunkCount => active.Count;
+    public int PooledChunkCount => active.Count + spare.Count;
+    public int RetainedSampleCount => profile == null ? 0 : profile.RetainedSampleCount;
+    // ScrollScale (0..1) lets a miniboss arena freeze the corridor. ScrollSpeed is the effective current speed
+    // every moving system sweeps against; BaseScrollSpeed is the configured speed the generator planned for.
+    private float scrollScale = 1f;
+    public float ScrollScale { get => scrollScale; set => scrollScale = Mathf.Clamp01(value); }
+    public float ScrollSpeed => scrollSpeed * scrollScale;
+    public float BaseScrollSpeed => scrollSpeed;
+    [SerializeField] private float formationCorrectionSpeed = 2.5f, encounterHorizon = 1.5f;
+    public float FormationCorrectionSpeed => formationCorrectionSpeed;
+    public float EncounterHorizon => encounterHorizon;
+    public TerrainCorridorProfile Profile => profile;
+    public double LogicalX(float x) => x - OriginX + CurrentTravel;
+
+    private void Awake() { EnsureInitialized(); }
+
+    public void EnsureInitialized()
+    {
+        if (profile != null) return;
+        if (worldCamera == null) worldCamera = Camera.main;
+        if (worldCamera == null || !worldCamera.orthographic || chunkPrefab == null || terrainMaterial == null)
+            throw new InvalidOperationException("Corridor requires its fixed orthographic camera, chunk prefab and material.");
+        GetCameraEdges(out Vector3 bottomLeft, out Vector3 topRight);
+        generation.visibleBottom = bottomLeft.y; generation.visibleTop = topRight.y;
+        ConfigurePlayerCertificate();
+        generation.terrainSpeed = scrollSpeed;
+        generation.routeClearance = playerClearance;
+        generation.Validate();
+        float[] values = { scrollSpeed, chunkLength, generateAhead, cleanupBehind,
+            playerClearance, enemyClearance, memberGap, collectibleClearance, outerMargin, formationCorrectionSpeed, encounterHorizon };
+        foreach (float value in values)
+            if (float.IsNaN(value) || float.IsInfinity(value) || value < 0f)
+                throw new ArgumentException("Corridor distances, speeds and clearances must be finite and nonnegative.");
+        if (chunkLength <= 0f || outerMargin <= 0f || scrollSpeed <= 0f || formationCorrectionSpeed <= 0f || encounterHorizon <= 0f)
+            throw new ArgumentException("Chunk length and outer margin must be positive.");
+        segments = Mathf.RoundToInt(chunkLength / generation.vertexSpacing);
+        if (segments < 1 || Mathf.Abs(segments * generation.vertexSpacing - chunkLength) > 0.0001f)
+            throw new ArgumentException("Chunk length must be a whole number of vertex intervals.");
+        // A seed preset (CS4098 Tools/Seeds) replaces the configured seed for this run only.
+        generation.seed = SeedPresets.TerrainSeed(generation.seed, SeedPresets.Active);
+        profile = new TerrainCorridorProfile(generation);
+        EnsureCoverage(bottomLeft.x, topRight.x);
+    }
+
+    private double CurrentTravel => active.Count == 0 ? travelled :
+        OriginX + active[0].Index * (double)chunkLength - active[0].PositionX;
+
+    private void FixedUpdate()
+    {
+        if (GameManager.Instance != null && !GameManager.Instance.CanAwardScore) return;
+        EnsureInitialized();
+        travelled += ScrollSpeed * (double)Time.fixedDeltaTime;
+        GetCameraEdges(out Vector3 left, out Vector3 right);
+        EnsureCoverage(left.x, right.x);
+        for (int i = 0; i < active.Count; i++)
+            active[i].ScrollTo((float)(OriginX + active[i].Index * (double)chunkLength - travelled));
+        profile.DiscardBefore(Math.Max(0L, active[0].Index * segments));
+    }
+
+    private TerrainCorridorChunk Acquire(long index)
+    {
+        TerrainCorridorChunk chunk = spare.Count > 0 ? spare.Pop() : Instantiate(chunkPrefab, transform);
+        chunk.gameObject.SetActive(true);
+        chunk.Build(index, segments, profile, generation.visibleBottom - outerMargin,
+            generation.visibleTop + outerMargin, terrainMaterial);
+        chunk.Place((float)(OriginX + index * (double)chunkLength - travelled));
+        return chunk;
+    }
+
+    // [Sample note] Keeps chunks covering the camera plus a margin, recycling them through the
+    // spare stack.
+    private void EnsureCoverage(float cameraLeft, float cameraRight)
+    {
+        while (active.Count > 0 && active[0].PositionX + chunkLength < cameraLeft - cleanupBehind)
+        {
+            TerrainCorridorChunk old = active[0]; active.RemoveAt(0);
+            old.gameObject.SetActive(false); spare.Push(old);
+        }
+        long first = (long)Math.Floor((cameraLeft - cleanupBehind - OriginX + travelled) / chunkLength);
+        long last = (long)Math.Floor((cameraRight + generateAhead - OriginX + travelled) / chunkLength);
+        if (active.Count == 0) active.Add(Acquire(first));
+        while (active[0].Index > first) active.Insert(0, Acquire(active[0].Index - 1));
+        while (active[active.Count - 1].Index < last) active.Add(Acquire(active[active.Count - 1].Index + 1));
+        // Destroy spare chunks beyond what the current camera needs (for example after a resize).
+        int capacity = Mathf.CeilToInt((cameraRight - cameraLeft + cleanupBehind + generateAhead) / chunkLength) + 2;
+        while (active.Count + spare.Count > capacity && spare.Count > 0)
+            Destroy(spare.Pop().gameObject);
+    }
+
+    public TerrainCorridorProfile.Interval SafeInterval(float rootX, TerrainCorridorProfile.Footprint footprint, float margin)
+    {
+        EnsureInitialized();
+        return profile.SafeInterval(rootX - OriginX + CurrentTravel, footprint, margin);
+    }
+
+    public float MinimumWidth(float left, float right)
+    {
+        EnsureInitialized();
+        return profile.MinimumWidth(left - OriginX + CurrentTravel, right - OriginX + CurrentTravel);
+    }
+
+    public float CentreAt(float x)
+    {
+        EnsureInitialized();
+        return profile.Evaluate(x - OriginX + CurrentTravel).Centre;
+    }
+
+    public bool PlacePlayer(GameObject player, float x, float z)
+    {
+        if (!TryGetPlayerPosition(player, new Vector3(x, 0f, z), out Vector3 position)) return false;
+        player.transform.position = position;
+        return true;
+    }
+
+    // [Sample note] Respawn: put the ship in the middle of the range of heights from which it can
+    // still get through.
+    public bool TryGetPlayerPosition(GameObject definition, Vector3 requested, out Vector3 position)
+    {
+        TerrainCorridorProfile.Footprint footprint = Measure(definition);
+        EnsureInitialized();
+        // Uses the normal scroll speed even when a miniboss has frozen the corridor: the backward check
+        // needs a positive speed, and assuming the corridor moves is the safer case.
+        TerrainCorridorProfile.Interval interval = profile.ViablePlayerInterval(LogicalX(requested.x),
+            footprint, playerClearance, generation.routeSpeed, scrollSpeed, generation.reactionTime);
+        GetCameraEdges(out Vector3 left, out Vector3 right);
+        position = requested;
+        if (!interval.Valid || requested.x + footprint.MinX < left.x || requested.x + footprint.MaxX > right.x)
+        {
+            Debug.LogError("No safe terrain-aware player position at the preserved spawn X.", this);
+            return false;
+        }
+        position.y = interval.Midpoint;
+        return true;
+    }
+
+    // [Sample note] The guarantee uses the actual ship, not a hard-coded size: the hitbox covers
+    // both the scene player and the respawn prefab, and the speed is the slowest
+    // speed setting.
+    private void ConfigurePlayerCertificate()
+    {
+        bool found = false;
+        var union = new TerrainCorridorProfile.Footprint(float.PositiveInfinity, float.NegativeInfinity,
+            float.PositiveInfinity, float.NegativeInfinity);
+        float minimumSpeed = float.PositiveInfinity;
+        Action<GameObject> include = actor =>
+        {
+            if (actor == null) return;
+            var f = Measure(actor);
+            union.MinX = Mathf.Min(union.MinX, f.MinX); union.MaxX = Mathf.Max(union.MaxX, f.MaxX);
+            union.MinY = Mathf.Min(union.MinY, f.MinY); union.MaxY = Mathf.Max(union.MaxY, f.MaxY);
+            var movement = actor.GetComponent<PlayerMovement>();
+            IReadOnlyList<float> speeds = movement == null ? null : movement.SpeedLevels;
+            if (speeds == null || speeds.Count == 0) throw new InvalidOperationException("Player movement speeds are required.");
+            foreach (float speed in speeds)
+            {
+                if (speed <= 0 || float.IsNaN(speed) || float.IsInfinity(speed)) throw new InvalidOperationException("Invalid player speed.");
+                minimumSpeed = Mathf.Min(minimumSpeed, speed);
+            }
+            found = true;
+        };
+        foreach (var player in FindObjectsByType<PlayerHealth>(FindObjectsInactive.Include))
+            if (player.gameObject.scene == gameObject.scene) include(player.gameObject);
+        foreach (var manager in FindObjectsByType<GameManager>(FindObjectsInactive.Include))
+            if (manager.gameObject.scene == gameObject.scene) include(manager.PlayerPrefab);
+        if (!found) throw new InvalidOperationException("Terrain needs the actual scene player or respawn definition for its route certificate.");
+        generation.playerMinX = union.MinX; generation.playerMaxX = union.MaxX;
+        generation.playerMinY = union.MinY; generation.playerMaxY = union.MaxY;
+        generation.routeSpeed = minimumSpeed;
+    }
+
+    public static TerrainCorridorProfile.Footprint Measure(GameObject actor)
+    {
+        bool found = false;
+        float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
+        float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+        Action<Transform, Vector2, Vector2> include = (t, centre, half) =>
+        {
+            for (int x = -1; x <= 1; x += 2)
+                for (int y = -1; y <= 1; y += 2)
+                {
+                    Vector3 p = t.TransformPoint(new Vector3(centre.x + x * half.x, centre.y + y * half.y, 0f)) - actor.transform.position;
+                    minX = Mathf.Min(minX, p.x); maxX = Mathf.Max(maxX, p.x);
+                    minY = Mathf.Min(minY, p.y); maxY = Mathf.Max(maxY, p.y); found = true;
+                }
+        };
+        foreach (SpriteRenderer renderer in actor.GetComponentsInChildren<SpriteRenderer>())
+            if (renderer.enabled && renderer.sprite != null)
+                include(renderer.transform, renderer.sprite.bounds.center, renderer.sprite.bounds.extents);
+        foreach (Collider2D collider in actor.GetComponentsInChildren<Collider2D>())
+        {
+            if (!collider.enabled) continue;
+            if (collider is BoxCollider2D box) include(box.transform, box.offset, box.size / 2f);
+            else if (collider is CircleCollider2D circle)
+                include(circle.transform, circle.offset, new Vector2(circle.radius, circle.radius));
+            else throw new ArgumentException("Unsupported actor collider footprint: " + collider.GetType().Name);
+        }
+        if (!found) throw new ArgumentException("Actor has no enabled sprite or collider footprint.");
+        return new TerrainCorridorProfile.Footprint(minX, maxX, minY, maxY);
+    }
+
+    private void GetCameraEdges(out Vector3 bottomLeft, out Vector3 topRight)
+    {
+        float distance = Mathf.Abs(worldCamera.transform.position.z);
+        bottomLeft = worldCamera.ViewportToWorldPoint(new Vector3(0f, 0f, distance));
+        topRight = worldCamera.ViewportToWorldPoint(new Vector3(1f, 1f, distance));
+    }
+}
+
+
+// ---- File 6/7: Assets/Scripts/IHorizontalMover.cs ----
+// [Sample note] A one-property interface implemented by Enemy, EnemySeeker and EnemyShooter, so
+// EnemySpawner can add up an enemy's horizontal speed without knowing which movement
+// components it has.
+
+// Implemented by enemy movement components so spawning code can read their speed.
+public interface IHorizontalMover { float HorizontalSpeed { get; } }
+
+
+// ---- File 7/7: Assets/Scripts/EnemySpawner.cs ----
+// [Sample note] Formations (X, V and circle) are placed only where every member fits and the whole
+// group can follow the corridor while on screen. If the full layout does not fit,
+// four smaller layouts are tried before the wave is skipped and the reason recorded.
+
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+public class EnemySpawner : MonoBehaviour
+{
+    public enum FormationType { X, V, Circle }
+    public enum SuppressionReason { None, FormationDoesNotFit, MovementRoute, MemberSpacing, CombatRestriction }
+    [SerializeField] private TerrainCorridor terrain;
+    [SerializeField] private bool restrictBottleneckCombat = true;
+    [SerializeField] private float dangerousCombatGap = 5.25f;
+    // Played when a formation enemy dies in combat (see EnemyScoreTracker).
+    [SerializeField] private DeathExplosion deathExplosion;
+    public DeathExplosion DeathExplosion => deathExplosion;
+    public SuppressionReason LastSuppressionReason { get; private set; }
+    public int LastLayout { get; private set; }
+    public int LastMemberCount { get; private set; }
+    public bool SpawnFormation(FormationType type, float verticalOffset, GameObject prefab)
+    {
+        terrain = GameManager.ResolveTerrainReference(terrain, gameObject.scene);
+        terrain.EnsureInitialized();
+        if (terrain.ActiveChunkCount == 0 || prefab == null) throw new InvalidOperationException("Enemy spawning requires terrain and a prefab.");
+        LastSuppressionReason = SuppressionReason.None; LastLayout = -1; LastMemberCount = 0;
+        var footprint = TerrainCorridor.Measure(prefab);
+        float speed = HorizontalSpeed(prefab);
+        bool combat = prefab.GetComponent<EnemySeeker>() != null || prefab.GetComponent<EnemyShooter>() != null;
+        // Gameplay rule: no shooting enemies in narrow passages. Separate from the fit checks below.
+        if (restrictBottleneckCombat && combat && terrain.MinimumWidth(transform.position.x - 3.4f, transform.position.x + 3.4f) < dangerousCombatGap)
+        { LastSuppressionReason = SuppressionReason.CombatRestriction; return false; }
+        Vector3[] positions = null;
+        for (int candidate = 0; candidate < 5; candidate++)
+        {
+            var offsets = Candidate(type, candidate);
+            if (offsets == null) continue;
+            float maxX = float.NegativeInfinity;
+            foreach (var o in offsets) maxX = Mathf.Max(maxX, o.x);
+            // Check the route until the last member reaches the despawn line, letting the formation
+            // shift up or down as it goes.
+            float duration = speed > 0 ? Mathf.Max(terrain.EncounterHorizon, (transform.position.x + maxX + 12.01f) / speed) : terrain.EncounterHorizon;
+            if (!TryPlacement(terrain.Profile, terrain.LogicalX(transform.position.x), offsets, footprint,
+                terrain.EnemyClearance, terrain.MemberGap, terrain.ScrollSpeed - speed, terrain.FormationCorrectionSpeed,
+                duration, verticalOffset, out float y, out var reason))
+            { LastSuppressionReason = reason; continue; }
+            positions = new Vector3[offsets.Length];
+            for (int i = 0; i < offsets.Length; i++) positions[i] = new Vector3(transform.position.x + offsets[i].x, y + offsets[i].y, transform.position.z);
+            LastLayout = candidate; LastMemberCount = offsets.Length; break;
+        }
+        if (positions == null) return false;
+        LastSuppressionReason = SuppressionReason.None;
+        var actors = new GameObject[positions.Length];
+        for (int i = 0; i < actors.Length; i++) actors[i] = Instantiate(prefab, positions[i], Quaternion.identity);
+        var record = new EnemyScoreTracker.FormationRecord(GameManager.Instance, actors.Length);
+        var group = new TerrainAwareEnemy.Group(terrain, actors, speed);
+        foreach (var actor in actors)
+        {
+            actor.AddComponent<EnemyScoreTracker>().Initialize(record, deathExplosion);
+            actor.AddComponent<TerrainAwareEnemy>().Initialize(group);
+        }
+        return true;
+    }
+    // [Sample note] Checks that members do not overlap, that each member has a safe height range,
+    // and that FormationRoute proves the group can follow the terrain.
+    public static bool TryPlacement(TerrainCorridorProfile profile, double rootX, Vector2[] offsets,
+        TerrainCorridorProfile.Footprint footprint, float clearance, float memberGap, float relativeSpeed,
+        float correctionSpeed, float duration, float preference, out float y, out SuppressionReason reason)
+    {
+        y = 0; reason = SuppressionReason.None;
+        var ox = new float[offsets.Length]; var oy = new float[offsets.Length]; var bodies = new TerrainCorridorProfile.Footprint[offsets.Length];
+        var immediate = new TerrainCorridorProfile.Interval(float.NegativeInfinity, float.PositiveInfinity);
+        for (int i = 0; i < offsets.Length; i++)
+        {
+            ox[i] = offsets[i].x; oy[i] = offsets[i].y; bodies[i] = footprint;
+            var interval = profile.SafeInterval(rootX + ox[i], footprint, clearance);
+            interval.Lower -= oy[i]; interval.Upper -= oy[i]; immediate = TerrainCorridorProfile.Interval.Intersect(immediate, interval);
+            for (int j = 0; j < i; j++)
+            {
+                bool separateX = Math.Abs(ox[i] - ox[j]) >= footprint.MaxX - footprint.MinX + memberGap - 1e-5;
+                bool separateY = Math.Abs(oy[i] - oy[j]) >= footprint.MaxY - footprint.MinY + memberGap - 1e-5;
+                if (!separateX && !separateY) { reason = SuppressionReason.MemberSpacing; return false; }
+            }
+        }
+        if (!immediate.Valid) { reason = SuppressionReason.FormationDoesNotFit; return false; }
+        var viable = TerrainReachabilityValidator.FormationRoute(profile, rootX, ox, oy, bodies, clearance + 0.05f, relativeSpeed, correctionSpeed, duration);
+        viable = TerrainCorridorProfile.Interval.Intersect(viable, immediate);
+        if (!viable.Valid) { reason = SuppressionReason.MovementRoute; return false; }
+        y = viable.Clamp(preference); return true;
+    }
+    // [Sample note] Fallback layouts: roomy, compact, squashed to 90% and 80%, then fewer members.
+    public static Vector2[] Candidate(FormationType type, int candidate)
+    {
+        if (candidate == 0) return GetFormation(type, true);
+        var compact = GetFormation(type);
+        if (candidate == 1) return compact;
+        if (candidate == 2 || candidate == 3)
+        {
+            float scale = candidate == 2 ? 0.9f : 0.8f;
+            for (int i = 0; i < compact.Length; i++) compact[i] = new Vector2(compact[i].x, compact[i].y * scale);
+            return compact;
+        }
+        if (candidate == 4 && type == FormationType.X) return new[] { compact[1], compact[2], compact[3], compact[4] };
+        if (candidate == 4 && type == FormationType.V) return new[] { compact[0], compact[2], compact[4] };
+        return null;
+    }
+    // [Sample note] Adds up every IHorizontalMover on the prefab. The Shooter has two movement
+    // components, so its speeds add.
+    private static float HorizontalSpeed(GameObject prefab)
+    {
+        float total = 0;
+        foreach (var mover in prefab.GetComponents<IHorizontalMover>())
+        {
+            float v = mover.HorizontalSpeed;
+            if (v < 0 || float.IsNaN(v) || float.IsInfinity(v)) throw new InvalidOperationException("Invalid enemy speed.");
+            total += v;
+        }
+        return total;
+    }
+    public static Vector2[] GetFormation(FormationType type) => GetFormation(type, false);
+    public static Vector2[] GetFormation(FormationType type, bool roomy)
+    {
+        float arm = roomy ? 1.1f : 0.55f;
+        switch (type)
+        {
+            case FormationType.X: return new[] { new Vector2(0, 0), new Vector2(-1.4f, -arm), new Vector2(-1.4f, arm), new Vector2(1.4f, -arm), new Vector2(1.4f, arm) };
+            case FormationType.V: return new[] { new Vector2(-2.8f, arm), new Vector2(-1.4f, 0), new Vector2(0, -arm), new Vector2(1.4f, 0), new Vector2(2.8f, arm) };
+            case FormationType.Circle:
+                float radius = roomy ? 1.4f : 0.75f;
+                return new[] { new Vector2(-1.4f, 0), new Vector2(0, radius), new Vector2(1.4f, 0), new Vector2(0, -radius) };
+            default: throw new ArgumentOutOfRangeException(nameof(type));
+        }
+    }
+}
