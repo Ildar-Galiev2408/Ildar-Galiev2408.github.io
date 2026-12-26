@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ildar Galiev: portfolio</title>
+<meta name="description" content="Game systems, procedural generation and graphics work by Ildar Galiev, for the Master of Entertainment Technology at Carnegie Mellon.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --slate: #1c2430;      /* the game's background */
+    --panel: #232d3a;      /* the game's wall panels */
+    --rock: #5e707c;       /* the game's terrain */
+    --line: #33404f;
+    --text: #e4ebf1;
+    --muted: #a3b1bd;
+    --cyan: #74d4ff;       /* Rocket Salvo missiles */
+    --ember: #f2a246;      /* enemy fire */
+    --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --cond: "IBM Plex Sans Condensed", "Arial Narrow", "Roboto Condensed", system-ui, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    --measure: 40rem;
+    --wide: 64rem;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--slate); color: var(--text);
+    font: 400 1.0625rem/1.6 var(--sans);
+  }
+  a { color: var(--cyan); text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+  a:hover { text-decoration-thickness: 2px; }
+  :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; border-radius: 2px; }
+  img { display: block; max-width: 100%; height: auto; }
+
+  /* ---------- Hero: a seeded corridor like the one in the game ---------- */
+  .hero { position: relative; height: clamp(320px, 52vh, 460px); overflow: hidden; background: var(--slate); }
+  .hero canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .hero-text {
+    position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%);
+    max-width: var(--wide); margin: 0 auto; padding: 0 1.5rem;
+  }
+  .hero h1 {
+    margin: 0; font: 700 clamp(2.75rem, 7.5vw, 5.5rem)/0.95 var(--cond);
+    letter-spacing: -0.01em;
+  }
+  .hero p { margin: 0.6rem 0 0; font: 500 clamp(1.05rem, 2vw, 1.3rem)/1.35 var(--cond); color: var(--muted); max-width: 44rem; }
+  .seed {
+    position: absolute; right: 1rem; bottom: 0.9rem; display: flex; gap: 0.75rem; align-items: center;
+    font: 400 0.8rem/1 var(--mono); color: #d9e2ea;
+  }
+  .seed button {
+    font: 500 0.8rem/1 var(--sans); color: var(--slate); background: var(--text);
+    border: 0; border-radius: 3px; padding: 0.45rem 0.7rem; cursor: pointer;
+  }
+  .seed button:hover { background: var(--cyan); }
+
+  /* ---------- Layout ---------- */
+  main { max-width: var(--wide); margin: 0 auto; padding: 0 1.5rem 4rem; }
+  .intro { display: grid; grid-template-columns: minmax(0, 1fr) 19rem; gap: 3rem; padding: 3rem 0 1rem; }
+  .intro p { margin: 0 0 1rem; max-width: var(--measure); }
+  .contact { color: var(--muted); }
+  .contents { border-left: 1px solid var(--line); padding-left: 1.5rem; font-size: 0.95rem; }
+  .contents h2 { font: 600 1rem/1.3 var(--cond); margin: 0 0 0.25rem; color: var(--muted); }
+  .contents ul { list-style: none; margin: 0 0 1.25rem; padding: 0; }
+  .contents li { margin: 0.3rem 0; }
+
+  .project { margin-top: 3.5rem; }
+  .project-head {
+    border-top: 1px solid var(--rock); padding-top: 1.25rem; margin-bottom: 0.5rem;
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 2rem; align-items: baseline;
+  }
+  .project-head h2 { margin: 0; font: 700 clamp(1.7rem, 3.4vw, 2.3rem)/1.1 var(--cond); }
+  .project-head p { margin: 0; color: var(--muted); }
+
+  .work { padding: 2.25rem 0 1rem; }
+  .work + .work { border-top: 1px solid var(--line); }
+  .work h3 { margin: 0 0 0.5rem; font: 600 1.55rem/1.2 var(--cond); }
+  .work p { max-width: var(--measure); margin: 0 0 1rem; }
+  .facts { display: flex; flex-wrap: wrap; gap: 0.25rem 2rem; margin: 0 0 1.25rem; font-size: 0.92rem; color: var(--muted); }
+  .facts div { display: flex; gap: 0.4rem; }
+  .facts dt { color: var(--text); font-weight: 500; }
+  .facts dd { margin: 0; }
+
+  figure { margin: 1.5rem 0; }
+  figure img { border: 1px solid var(--line); background: #0f141b; }
+  figcaption { margin-top: 0.5rem; font-size: 0.88rem; color: var(--muted); max-width: var(--measure); }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  .pair figure { margin: 0; }
+  .grid4 { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin: 1.5rem 0; }
+  .grid4 figure { margin: 0; }
+
+  .video { position: relative; aspect-ratio: 16 / 9; background: #0f141b; border: 1px solid var(--line); margin: 1.5rem 0 0.5rem; }
+  .video img, .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; object-fit: cover; }
+  .video .note {
+    position: absolute; left: 1rem; bottom: 1rem; margin: 0; padding: 0.4rem 0.7rem;
+    background: rgba(28, 36, 48, 0.9); font-size: 0.9rem; border-radius: 3px;
+  }
+
+  pre {
+    margin: 1.25rem 0; padding: 1rem 1.1rem; overflow-x: auto; background: var(--panel);
+    border-left: 3px solid var(--rock); font: 400 0.82rem/1.55 var(--mono); color: #d6dee6; tab-size: 4;
+  }
+  pre .c { color: #8fa1af; }
+  .code-cap { font-size: 0.88rem; color: var(--muted); margin-top: -0.6rem; }
+  .eq { font-family: var(--mono); font-size: 0.95em; white-space: nowrap; }
+
+  .links { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin: 0.5rem 0 1rem; padding: 0; list-style: none; }
+  .links a { font-weight: 500; }
+  .small { font-size: 0.9rem; color: var(--muted); }
+
+  footer { max-width: var(--wide); margin: 0 auto; padding: 2rem 1.5rem 3rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.92rem; }
+  footer p { margin: 0 0 0.4rem; max-width: var(--measure); }
+
+  @media (max-width: 820px) {
+    .intro { grid-template-columns: 1fr; gap: 1.5rem; }
+    .contents { border-left: 0; padding-left: 0; border-top: 1px solid var(--line); padding-top: 1.25rem; }
+  }
+  @media (max-width: 560px) {
+    body { font-size: 1rem; }
+    .pair, .grid4 { grid-template-columns: 1fr; }
+    .seed span { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero" aria-label="Ildar Galiev">
+  <canvas id="corridor" aria-hidden="true"></canvas>
+  <div class="hero-text">
+    <h1>Ildar Galiev</h1>
+    <p>Gameplay systems, procedural generation and balance</p>
+  </div>
+  <div class="seed">
+    <span id="seed-label">seed 2408</span>
+    <button type="button" id="reroll">New terrain</button>
+  </div>
+</header>
+
+<main>
+  <section class="intro" aria-label="About">
+    <div>
+      <p>I study Computer Science and Statistics at the University of St Andrews and graduate in July 2027. I like the parts of games that sit under the surface: systems that generate content, weapons with real trade-offs, and the numbers that decide whether a game is balanced. I have also played <i>Hearthstone</i> competitively for years and reached first place on the European ladder in April 2026.</p>
+      <p>The six pieces below come from two projects: my final-year game, a procedural shoot ’em up in Unity, and my Computer Graphics coursework, a museum gallery built in WebGL. The terrain at the top of this page is generated the same way as the game’s, in miniature.</p>
+      <p class="contact"><a href="mailto:ildarey2408@gmail.com">ildarey2408@gmail.com</a> &nbsp; <a href="https://github.com/Ildar-Galiev2408">GitHub</a></p>
+    </div>
+    <nav class="contents" aria-label="Contents">
+      <h2>Procedural shoot ’em up</h2>
+      <ul>
+        <li><a href="#gameplay">Gameplay video</a></li>
+        <li><a href="#terrain">Terrain that can’t trap the player</a></li>
+        <li><a href="#salvo">Rocket Salvo</a></li>
+        <li><a href="#encounters">Encounters, hazards and upgrades</a></li>
+      </ul>
+      <h2>WebGL museum gallery</h2>
+      <ul>
+        <li><a href="#gallery">The gallery and the rose window</a></li>
+        <li><a href="#bonsai">A bonsai grown from an L-system</a></li>
+      </ul>
+    </nav>
+  </section>
+
+  <!-- ================= Project 1 ================= -->
+  <section class="project" aria-labelledby="p1">
+    <div class="project-head">
+      <h2 id="p1">Procedural shoot ’em up</h2>
+      <p>Final-year project, University of St Andrews</p>
+    </div>
+
+    <article class="work" id="gameplay">
+      <h3>Gameplay video</h3>
+      <dl class="facts">
+        <div><dt>Role</dt><dd>Solo project</dd></div>
+        <div><dt>Built with</dt><dd>Unity 6, C#</dd></div>
+        <div><dt>When</dt><dd>September 2026 to now</dd></div>
+      </dl>
+      <p>A side-scrolling shoot ’em up in which the terrain, enemy encounters, background and enemy sprites are all generated from a seed. Each system draws from its own random stream, so the same seed always replays exactly the same run. The video shows two and a half minutes of one run, including a miniboss fight and the upgrade shop.</p>
+      <!-- To show the video: upload it to YouTube as unlisted and put its ID (the part after v=) in data-youtube below. -->
+      <div class="video" data-youtube="">
+        <img src="img/shmup-miniboss.jpg" alt="The player's blue ship firing a curving volley of missiles at an orange miniboss inside a grey cave corridor">
+        <p class="note">Gameplay video coming soon</p>
+      </div>
+    </article>
+
+    <article class="work" id="terrain">
+      <h3>Terrain that can’t trap the player</h3>
+      <dl class="facts">
+        <div><dt>Focus</dt><dd>Procedural generation, constraint checking</dd></div>
+        <div><dt>Code</dt><dd>About 530 lines of C#</dd></div>
+      </dl>
+      <p>My first generator only kept a minimum gap between the floor and the ceiling. One seed produced a tunnel that left a fifth of the screen to fly through and went on for a long stretch. That was the end of that version.</p>
+      <p>The rebuilt generator works block by block. Each ridge, cluster of peaks or terrace is proposed from the seed, then tested, repaired or rejected. The test sweeps the ship’s real hitbox along the corridor at its slowest speed and tracks every height the ship could reach. If that range ever becomes empty, the feature is lowered, moved or dropped. The meshes and colliders are built from the same samples, so what the player sees is exactly what they hit, and the same check is reused to place enemy formations and choose safe respawn points.</p>
+      <figure>
+        <img src="img/shmup-terrain.jpg" alt="A tall stepped terrace rising from the cave floor, with the ship flying over it" loading="lazy">
+        <figcaption>A tall terrace that passed the check: the ship can still clear it at its slowest speed.</figcaption>
+      </figure>
+<pre><code><span class="c">// Working left to right, it keeps the range of heights the ship could be at.
+// Each step it intersects that range with the safe heights for the ship's hitbox
+// swept over the step, then widens it by the furthest the ship can climb or dive
+// in that time. If the range ever becomes empty, the terrain is rejected.</span>
+public static bool ValidateSamples(Sample[] samples, Settings s)
+{
+    var body = s.PlayerFootprint;
+    body.MaxX += s.terrainSpeed * s.reactionTime;
+    float margin = s.routeClearance + s.timingGuard;
+    var reachable = Interval.Intersect(LocalInterval(samples, s, 0, body, margin), new Interval(0, 0));
+    float move = s.routeSpeed * s.vertexSpacing / s.terrainSpeed;
+    for (int i = 0; i &lt; samples.Length - 1; i++)
+    {
+        var swept = body; swept.MaxX += s.vertexSpacing;
+        var slab = LocalInterval(samples, s, i, swept, margin);
+        var entry = Interval.Intersect(reachable, slab);
+        if (!entry.Valid) return false;
+        reachable = Interval.Intersect(slab, new Interval(entry.Lower - move, entry.Upper + move));
+    }
+    <span class="c">// The ship must be able to finish at the centre height, ready for the next block.</span>
+    return reachable.Valid &amp;&amp; reachable.Lower &lt;= 0 &amp;&amp; reachable.Upper &gt;= 0;
+}</code></pre>
+      <p class="code-cap">Excerpt from the reachability check, with type names shortened.</p>
+      <ul class="links">
+        <li><a href="code/terrain.txt">Read the full terrain code</a></li>
+      </ul>
+    </article>
+
+    <article class="work" id="salvo">
+      <h3>Rocket Salvo</h3>
+      <dl class="facts">
+        <div><dt>Focus</dt><dd>Weapon design, game maths</dd></div>
+        <div><dt>Code</dt><dd>About 270 lines of C#</dd></div>
+      </dl>
+      <p>A weapon that stockpiles missiles while it is equipped and fires them all in one volley. Charging has diminishing returns, so hoarding pays off less and less: the stockpile grows as <span class="eq">ds/dt = r / (1 + s/K)</span>. I solved that equation exactly over each frame, so the weapon charges at the same rate whether the game runs at 30 or 240 frames per second.</p>
+      <p>Each missile flies its own damped, wavy path, with a closed-form position so its flight is identical on every machine. All projectiles use swept collision, so fast shots can’t slip through thin walls or enemies between frames.</p>
+      <figure>
+        <img src="img/shmup-salvo.jpg" alt="A trail of small cyan missiles curving from the player's ship towards the miniboss" loading="lazy">
+        <figcaption>A full volley on its way to the miniboss.</figcaption>
+      </figure>
+<pre><code><span class="c">// Grows by ds/dt = rate / (1 + s/scale): fast at first, slower the more is stored.</span>
+public sealed class Stockpile
+{
+    private double amount;
+    public int Count =&gt; (int)Math.Floor(amount);
+
+    <span class="c">// Exact solution over one frame, so charging does not depend on frame rate.
+    // With u = 1 + s/scale, the equation gives u_new = sqrt(u^2 + 2*rate*dt/scale).</span>
+    public void Advance(double dt, double rate, double scale)
+    {
+        if (dt &lt;= 0 || rate &lt;= 0 || scale &lt;= 0) return;
+        double u = 1 + amount / scale;
+        amount = scale * (Math.Sqrt(u * u + 2 * rate * dt / scale) - 1);
+    }
+
+    <span class="c">// Fires every whole missile and keeps progress towards the next one.</span>
+    public int Commit() { int n = Count; amount -= n; return n; }
+}</code></pre>
+      <ul class="links">
+        <li><a href="code/weapons.txt">Read the full weapon code</a></li>
+      </ul>
+    </article>
+
+    <article class="work" id="encounters">
+      <h3>Encounters, hazards and upgrades</h3>
+      <dl class="facts">
+        <div><dt>Focus</dt><dd>Pacing, enemy placement, progression</dd></div>
+      </dl>
+      <p>Every eight seconds the encounter system picks a formation, an enemy type and a height, then fits the formation to the corridor, trying tighter layouts if it doesn’t fit and skipping the slot if nothing does. Enemy sprites are generated fresh for each run. Seeded volcanoes throw fireballs on arcs the player can dodge, a miniboss arrives partway through, and capsules collected during the run buy upgrades in a shop.</p>
+      <div class="grid4">
+        <figure>
+          <img src="img/shmup-formation.jpg" alt="A line of red enemy ships approaching the player, one exploding" loading="lazy">
+          <figcaption>A line formation in open space.</figcaption>
+        </figure>
+        <figure>
+          <img src="img/shmup-formation-2.jpg" alt="A loose formation of purple saucers above a rise in the cave floor" loading="lazy">
+          <figcaption>A formation placed to fit above a rise in the floor.</figcaption>
+        </figure>
+        <figure>
+          <img src="img/shmup-volcano.jpg" alt="Small fireballs arcing up from a volcano on the cave floor" loading="lazy">
+          <figcaption>Fireballs from a seeded volcano.</figcaption>
+        </figure>
+        <figure>
+          <img src="img/shmup-shop.jpg" alt="Upgrade shop menu offering Rocket, Extra Life and Multishot for capsules" loading="lazy">
+          <figcaption>The upgrade shop.</figcaption>
+        </figure>
+      </div>
+    </article>
+  </section>
+
+  <!-- ================= Project 2 ================= -->
+  <section class="project" aria-labelledby="p2">
+    <div class="project-head">
+      <h2 id="p2">WebGL museum gallery</h2>
+      <p>Computer Graphics coursework, November 2026</p>
+    </div>
+
+    <article class="work" id="gallery">
+      <h3>The gallery and the rose window</h3>
+      <dl class="facts">
+        <div><dt>Role</dt><dd>Individual coursework</dd></div>
+        <div><dt>Built with</dt><dd>WebGL, JavaScript, GLSL</dd></div>
+      </dl>
+      <p>Four parts that build up one scene: a museum gallery after closing time. I modelled a 33-facet emerald, an amphora turned from a B-spline profile with handles swept along Bézier curves, and a Fabergé egg, each with a texture drawn in code, and lit them with Phong shading and a moving point light.</p>
+      <p>The advanced task was a light-emitting surface, so I made a stained-glass rose window. Each of its 25 panels is analysed for colour, area and centre and becomes a coloured point light, so the left of the room is lit amber and red and the right blue. A moon drifting behind the glass brightens the panels it passes, and the light in the room follows.</p>
+      <figure>
+        <img src="img/gfx-gallery.jpg" alt="A red-walled gallery with an amphora, an emerald and a Fabergé egg on marble plinths, lit by a glowing orb" loading="lazy">
+        <figcaption>The three exhibits under the moving point light.</figcaption>
+      </figure>
+      <figure>
+        <img src="img/gfx-egg-lighting.jpg" alt="The Fabergé egg shown four times: lit by ambient light only, diffuse only, specular only, and all three combined" loading="lazy">
+        <figcaption>The egg under ambient, diffuse and specular light on their own, then all three combined.</figcaption>
+      </figure>
+      <figure>
+        <img src="img/gfx-window-room.jpg" alt="The gallery lit only by the colourful rose window, beside the same room with the window light switched off" loading="lazy">
+        <figcaption>Left: the window alone lights the room. Right: the window’s light switched off.</figcaption>
+      </figure>
+      <figure>
+        <img src="img/gfx-window-vpls.jpg" alt="Close-ups of the rose window: the moon behind its left half, and the 25 panel lights shown as dots" loading="lazy">
+        <figcaption>The moon behind the left half of the window, and the 25 panel lights shown in their panels’ colours.</figcaption>
+      </figure>
+      <ul class="links">
+        <li><a href="graphics/part1.html">Run part 1: the emerald</a></li>
+        <li><a href="graphics/part2.html">Run part 2: the gallery</a></li>
+        <li><a href="graphics/part3.html">Run part 3: the rose window</a></li>
+      </ul>
+      <p class="small">The demos run in a desktop browser. Drag to move the camera; in part 3, O and W switch the orb and window lights, V shows the panel lights and M moves the moon.</p>
+    </article>
+
+    <article class="work" id="bonsai">
+      <h3>A bonsai grown from an L-system</h3>
+      <dl class="facts">
+        <div><dt>Focus</dt><dd>Procedural modelling, animation</dd></div>
+        <div><dt>Built with</dt><dd>WebGL, JavaScript, GLSL</dd></div>
+      </dl>
+      <p>The highest-level task in the coursework. The tree comes from a stochastic, parametric 3D L-system based on <i>The Algorithmic Beauty of Plants</i>: each bud is rewritten by one of three rules chosen at random, and a 3D turtle draws the result. Three ideas from the book make it look like a real tree. Branches droop under gravity, sibling branches spread 137.5° apart (the golden angle), and at every fork the parent’s squared radius equals the sum of its children’s, which is da Vinci’s rule for branch thickness.</p>
+      <p>The tree grows on screen, rebuilt every frame so that new branches stay attached to their growing parents. Every seed gives a different tree from the same rules.</p>
+      <figure>
+        <img src="img/gfx-bonsai-growth.jpg" alt="Four stages of a cherry bonsai growing on a plinth, from a bare trunk to a tree in blossom" loading="lazy">
+        <figcaption>The bonsai at four stages of growth.</figcaption>
+      </figure>
+      <p>Thirty automated tests check the meshes, matrices, lighting and L-system. One counts 20,000 rewrites and compares how often each rule was chosen with its probability: 0.549, 0.346 and 0.105 against 0.55, 0.35 and 0.10.</p>
+      <ul class="links">
+        <li><a href="graphics/part4.html">Run part 4: the bonsai</a></li>
+        <li><a href="graphics/tests.html">Run the tests</a></li>
+      </ul>
+      <p class="small">Press G for a new tree, and [ or ] for fewer or more generations.</p>
+    </article>
+  </section>
+</main>
+
+<footer>
+  <p>Ildar Galiev &nbsp; <a href="mailto:ildarey2408@gmail.com">ildarey2408@gmail.com</a></p>
+  <p>The graphics demos use glMatrix for vector maths, WebGL set-up helpers adapted from the module’s example code, and the public-domain mulberry32 random-number generator. Everything else on this page is my own work.</p>
+</footer>
+
+<script>
+(function () {
+  // Embed the gameplay video once a YouTube ID is set on the .video element.
+  var v = document.querySelector('.video');
+  var id = v && v.getAttribute('data-youtube');
+  if (id) {
+    v.innerHTML = '<iframe src="https://www.youtube-nocookie.com/embed/' + encodeURIComponent(id) +
+      '?rel=0" title="Procedural shoot \u2019em up gameplay" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>';
+  }
+
+  // A miniature version of the game's seeded corridor.
+  var canvas = document.getElementById('corridor');
+  var ctx = canvas.getContext('2d');
+  var label = document.getElementById('seed-label');
+  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+  var seed = 2408, offset = 0, W = 0, H = 0, dpr = 1, cache = {};
+  var BLOCK = 640;
+
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  // Each block and each wall has its own random stream, as in the game.
+  function block(n, wall) {
+    var key = seed + ':' + n + ':' + wall;
+    if (cache[key]) return cache[key];
+    var r = mulberry32((seed * 73856093) ^ (n * 19349663) ^ (wall ? 83492791 : 0));
+    var feats = [], count = 1 + Math.floor(r() * 3);
+    for (var i = 0; i < count; i++) {
+      var type = r(), len = 90 + r() * 260;
+      feats.push({ start: 40 + r() * (BLOCK - len - 80), len: len, h: 0.25 + r() * 0.75,
+                   kind: type < 0.4 ? 'ridge' : type < 0.75 ? 'terrace' : 'cluster', ph: r() * 6.28 });
+    }
+    return (cache[key] = feats);
+  }
+  function featureAt(f, x) {
+    var t = (x - f.start) / f.len;
+    if (t <= 0 || t >= 1) return 0;
+    if (f.kind === 'ridge') return f.h * (1 - Math.abs(2 * t - 1));
+    if (f.kind === 'terrace') return f.h * Math.min(1, Math.min(t, 1 - t) * 5);
+    return f.h * Math.max(0, Math.sin(t * Math.PI)) * (0.55 + 0.45 * Math.abs(Math.sin(t * 9 + f.ph)));
+  }
+  function wallHeight(x, wall) {
+    var n = Math.floor(x / BLOCK), lx = x - n * BLOCK, h = 0, feats = block(n, wall);
+    for (var i = 0; i < feats.length; i++) h = Math.max(h, featureAt(feats[i], lx));
+    return h;
+  }
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = canvas.clientWidth; H = canvas.clientHeight;
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw();
+  }
+
+  function draw() {
+    ctx.fillStyle = '#1c2430'; ctx.fillRect(0, 0, W, H);
+    // Wall panels, scrolling slower than the terrain.
+    ctx.strokeStyle = '#273240'; ctx.lineWidth = 1;
+    var p = 96, px = -((offset * 0.5) % p);
+    for (var x = px; x < W; x += p) { ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, H); ctx.stroke(); }
+    for (var y = 24; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); ctx.stroke(); }
+    // Floor and ceiling. Features stay within the outer 27% of each side, so the middle is always clear.
+    var base = Math.max(10, H * 0.035), reach = H * 0.27 - base;
+    ctx.fillStyle = '#5e707c';
+    [0, 1].forEach(function (wall) {
+      ctx.beginPath();
+      ctx.moveTo(0, wall ? H : 0);
+      for (var sx = 0; sx <= W + 4; sx += 4) {
+        var h = base + reach * wallHeight(sx + offset, wall);
+        ctx.lineTo(sx, wall ? H - h : h);
+      }
+      ctx.lineTo(W, wall ? H : 0);
+      ctx.closePath(); ctx.fill();
+    });
+  }
+
+  var last = 0;
+  function frame(t) {
+    if (!reduce.matches) {
+      var dt = last ? Math.min(50, t - last) : 16;
+      offset += dt * 0.05;
+      draw();
+    }
+    last = t;
+    requestAnimationFrame(frame);
+  }
+
+  document.getElementById('reroll').addEventListener('click', function () {
+    seed = Math.floor(Math.random() * 9000) + 1000;
+    cache = {}; offset = 0;
+    label.textContent = 'seed ' + seed;
+    draw();
+  });
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
